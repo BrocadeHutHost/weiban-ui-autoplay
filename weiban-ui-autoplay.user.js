@@ -1,7 +1,7 @@
 // ==UserScript==
-// @name         安全微伴 · 页面点击版自动学习（脚本猫）
+// @name         安全微伴 · 页面点击版自动学习
 // @namespace    local.weiban.ui.autoplay
-// @version      1.1.0
+// @version      1.1.1
 // @description  只通过页面点击/滚动自动学习安全微伴课程：不调用接口、不加速视频、正常倍速等待、人工验证码暂停、异常提示立即停止。
 // @author       local
 // @match        https://weiban.mycourse.cn/*
@@ -266,7 +266,7 @@
   }
 
   // ───────────────────────────────────────────────────────────
-  // 小浮层：脚本猫状态显示 / iframe 内提示
+  // 小浮层：状态显示 / iframe 内提示
   // ───────────────────────────────────────────────────────────
   function createShadowHost(cssText) {
     const host = document.createElement('div');
@@ -298,7 +298,6 @@
         border: 1px solid rgba(255,255,255,.12);
       }
       .title { display:flex; align-items:center; justify-content:space-between; font-weight:700; font-size:14px; margin-bottom:6px; }
-      .badge { font-size:11px; font-weight:500; color:#9ca3af; }
       .status { min-height:42px; color:#d1d5db; word-break:break-word; }
       .row { display:flex; gap:8px; margin-top:10px; }
       button {
@@ -318,7 +317,7 @@
     const panel = document.createElement('div');
     panel.className = 'panel';
     panel.innerHTML = `
-      <div class="title"><span>安全微伴 · 页面点击版</span><span class="badge">脚本猫</span></div>
+      <div class="title"><span>安全微伴 · 页面点击版</span></div>
       <div class="status" id="status">正在初始化…</div>
       <div class="row">
         <button id="toggle" type="button">开始刷课</button>
@@ -1533,6 +1532,8 @@
         '.success-button',
         '.page-end [class*="btn"]',
         '.page-success [class*="btn"]',
+        '.page-end .back-list',
+        '.page-end-back',
       ];
       for (const selector of selectors) {
         const el = firstVisible(selector);
@@ -1816,7 +1817,20 @@
         if (badText.test(text)) return false;
         if (el.closest('.btn-next-prev, .page-end, .aq-item-label, .ques-list-item, .page-radio')) return false;
 
+        // 关键：不能点“上一页/下一页”按钮里面的图片。
+        // 这类型课件把按钮写成 <a class="base-an btn-base btn-prev"><img ...></a>，
+        // 图片自身没有 class，但会继承 cursor:pointer，必须连同祖先按钮一起排除。
+        if (el.closest('.base-an, .btn-base')) return false;
+        const clickableAncestor = el.closest('a, button, [role="button"]');
+        if (clickableAncestor) {
+          const ancCls = String(clickableAncestor.className || '');
+          const ancText = cleanText(clickableAncestor.innerText);
+          if (badClass.test(ancCls) || badText.test(ancText)) return false;
+        }
+
         const known = /p26bg|grid\d|box\d|imgfile|dtfil|hotspot|expand|click|open|flip/i.test(cls);
+        // 普通图片/背景图不参与“展开内容”点击，避免误点翻页箭头、装饰图标
+        if (el.tagName === 'IMG' && !known) return false;
         let cursor = '';
         try {
           cursor = getComputedStyle(el).cursor;
@@ -1824,7 +1838,7 @@
         if (!known && cursor !== 'pointer' && el.getAttribute('role') !== 'button' && !el.onclick) {
           return false;
         }
-        if (!known && !/^(SPAN|IMG|A|I|BUTTON|DIV)$/.test(el.tagName)) return false;
+        if (!known && !/^(SPAN|A|I|BUTTON|DIV)$/.test(el.tagName)) return false;
 
         state.contentClicked.add(el);
         showBubble(`点击可展开内容：${cls || el.tagName}`);
