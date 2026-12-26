@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         安全微伴 · 页面点击版自动学习
 // @namespace    local.weiban.ui.autoplay
-// @version      1.2.0
+// @version      1.2.1
 // @description  只通过页面点击/滚动自动学习安全微伴课程：不调用接口、视频默认 6 倍速自动播放、动画停止后等 3 秒、课程间等 5 秒、人工验证码暂停、异常提示立即停止。
 // @author       local
 // @match        https://weiban.mycourse.cn/*
@@ -1621,6 +1621,7 @@
         '.success-button',
         '.page-end [class*="btn"]',
         '.page-success [class*="btn"]',
+        '.page-success-button',
         '.page-end .back-list',
         '.page-end-back',
       ];
@@ -1760,6 +1761,67 @@
         const el = firstVisible(selector);
         if (el && !isDisabled(el)) {
           await humanClick(el, '答题反馈继续');
+          return true;
+        }
+      }
+      return false;
+    }
+
+    // A11016 这类课件：.page-option + .page-commit，正确选项写在 data-all-answer="abcd"
+    async function handleOptionQuiz(state) {
+      if (state.optionQuizTried) return false;
+      const active = document.querySelector('.page-item.page-active') || document.querySelector('.page-active');
+      if (!active) return false;
+
+      const optionsRoot = active.querySelector('.page-options');
+      const commit = active.querySelector('.page-commit') || firstVisible('.page-commit');
+      const options = [...active.querySelectorAll('.page-option')].filter(isVisible);
+      if (!options.length || !commit) return false;
+
+      state.optionQuizTried = true;
+      const answerRaw = String(commit.getAttribute('data-all-answer') || '').toLowerCase();
+      const answerLetters = new Set(answerRaw.replace(/[^a-z]/g, '').split('').filter(Boolean));
+      let targets = options.filter((el) =>
+        answerLetters.has(String(el.getAttribute('data-answer') || '').toLowerCase())
+      );
+
+      const choiceMode = String((optionsRoot && optionsRoot.getAttribute('data-choice')) || '').toLowerCase();
+      if (!targets.length) {
+        // 没有 data-all-answer 时：多选题先尝试全选，单选题先选第一个
+        targets = choiceMode === 'multiple' ? options : [options[0]];
+        showBubble('选择题未找到 data-all-answer，先按当前策略尝试。', 'warn');
+      } else {
+        const letters = targets
+          .map((el) => String(el.getAttribute('data-answer') || '').toUpperCase())
+          .join('');
+        showBubble(`选择题：点击选项 ${letters} 并提交`);
+      }
+
+      for (const opt of targets) {
+        const letter = String(opt.getAttribute('data-answer') || '').toUpperCase();
+        await humanClick(opt, '选择题选项 ' + letter);
+        await sleep(randInt(300, 650));
+      }
+
+      await sleep(randInt(450, 900));
+      await humanClick(commit, '提交选择题');
+      await sleep(randInt(1400, 2400));
+      return true;
+    }
+
+    async function handleResultPage(state) {
+      const active = document.querySelector('.page-item.page-active') || document.querySelector('.page-active');
+      if (!active) return false;
+      const activeCls = String(active.className || '');
+
+      if (/page-fail/.test(activeCls)) {
+        if (state.resultTried) return false;
+        state.resultTried = true;
+        const btn = active.querySelector('.page-fail-button') || firstVisible('.page-fail-button');
+        if (btn) {
+          showBubble('答错结果页：点击重试', 'warn');
+          await humanClick(btn, '答错重试');
+          await sleep(randInt(1200, 2200));
           return true;
         }
       }
@@ -2091,6 +2153,8 @@
           state.hotspots = new Set();
           state.tried = new Set();
           state.quizTried = false;
+          state.optionQuizTried = false;
+          state.resultTried = false;
           state.questTried = false;
           state.radioTried = false;
           state.feedbackTried = false;
@@ -2125,6 +2189,8 @@
       }
 
       if (await handleFeedbackPage(state)) return true;
+      if (await handleResultPage(state)) return true;
+      if (await handleOptionQuiz(state)) return true;
       if (await handleAqQuiz(state)) return true;
       if (await handleQuestList(state)) return true;
       if (await handleCustomRadio(state)) return true;
@@ -2175,6 +2241,8 @@
         hotspots: new Set(),
         tried: new Set(),
         quizTried: false,
+        optionQuizTried: false,
+        resultTried: false,
         questTried: false,
         radioTried: false,
         feedbackTried: false,

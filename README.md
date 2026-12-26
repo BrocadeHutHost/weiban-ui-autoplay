@@ -55,6 +55,10 @@ https://brocadehuthost.github.io/weiban-ui-autoplay/
 - 修复答错反馈页卡住：
   - 识别 `.page-af*` 和 `.btn-af`；
   - 记录已经答错的选项，返回题目后自动换下一个选项，避免反复选同一个错误答案；
+- 支持 `A11016` 这类选择题：
+  - 识别 `.page-options`、`.page-option[data-answer]`、`.page-commit[data-all-answer]`；
+  - 按 `data-all-answer` 自动点击对应选项并提交；
+  - 识别 `.page-fail-button` 重试和 `.page-success-button` 完成；
 - 保留 `A11001` 的“上一页”误点修复：可展开内容点击会排除按钮祖先和普通图片。
 
 ## 历史修复
