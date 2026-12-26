@@ -28,7 +28,8 @@ https://brocadehuthost.github.io/weiban-ui-autoplay/
 - 两门课之间只等 **5 秒**；
 - 默认不安排长休息；
 - 点击之间保留较短随机停顿；
-- 视频保持正常 1 倍速，不静音、不修改 `currentTime`、不跳进度；
+- 视频默认 **6 倍速** 播放（只改 `playbackRate`，不修改 `currentTime`、不跳进度）；
+- 支持 xgplayer / HLS 播放器：自动点击 `.xgplayer-start` / 播放器播放按钮，自动播放被拦截时会静音后继续；
 - 不调用 `/pharos/...` 接口，不修改 `fetch` / `XMLHttpRequest`，不调用 `finishWxCourse()` 等内部函数。
 
 ---
@@ -43,7 +44,20 @@ https://brocadehuthost.github.io/weiban-ui-autoplay/
 
 ---
 
-## 本次修复
+## 最新修复（v1.2.0）
+
+- 修复 xgplayer / `#mse` 视频页进度一直显示 0 秒、无法自动播放：
+  - 自动识别并点击 `.xgplayer-start`、`.xgplayer-play` 等播放按钮；
+  - 点击视频和点击播放器按钮仍无法播放时，调用页面本地 `video.play()`；
+  - 浏览器仍拦截时，自动静音后继续播放；
+  - 进度改为读取真实 `video.currentTime` / `video.duration`，时长未加载时显示“已播放 m:ss（时长加载中）”，不再误报 0 秒；
+- 视频默认 6 倍速播放，并在 xgplayer 切换清晰度/重置倍速时自动恢复；
+- 修复答错反馈页卡住：
+  - 识别 `.page-af*` 和 `.btn-af`；
+  - 记录已经答错的选项，返回题目后自动换下一个选项，避免反复选同一个错误答案；
+- 保留 `A11001` 的“上一页”误点修复：可展开内容点击会排除按钮祖先和普通图片。
+
+## 历史修复
 
 - 修复“一直点上一步进入死循环”：
   - 某些课件把翻页按钮写成 `<a class="base-an btn-base btn-prev"><img ...></a>`；

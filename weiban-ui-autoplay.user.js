@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         安全微伴 · 页面点击版自动学习
 // @namespace    local.weiban.ui.autoplay
-// @version      1.1.1
-// @description  只通过页面点击/滚动自动学习安全微伴课程：不调用接口、不加速视频、正常倍速等待、人工验证码暂停、异常提示立即停止。
+// @version      1.2.0
+// @description  只通过页面点击/滚动自动学习安全微伴课程：不调用接口、视频默认 6 倍速自动播放、动画停止后等 3 秒、课程间等 5 秒、人工验证码暂停、异常提示立即停止。
 // @author       local
 // @match        https://weiban.mycourse.cn/*
 // @match        https://mcwk.mycourse.cn/*
@@ -30,6 +30,8 @@
     longBreakEvery: 0,
     longBreakMinMs: 0,
     longBreakMaxMs: 0,
+    // 视频默认 6 倍速播放（只改播放速度，不改进度条、不跳时间）
+    videoPlaybackRate: 6,
     maxCourseMinutes: 180,
     manualVideoWaitMs: 30 * 60 * 1000,
   };
@@ -54,7 +56,8 @@
     try {
       const rect = el.getBoundingClientRect();
       if (rect.width < 2 || rect.height < 2) return false;
-      const style = getComputedStyle(el);
+      const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+      const style = win.getComputedStyle(el);
       return (
         style.display !== 'none' &&
         style.visibility !== 'hidden' &&
@@ -1288,42 +1291,109 @@
       }
     }
 
+    function formatPlaybackTime(sec) {
+      const total = Math.max(0, Math.round(Number(sec) || 0));
+      const m = Math.floor(total / 60);
+      const s = total % 60;
+      return `${m}:${String(s).padStart(2, '0')}`;
+    }
+
+    function findPlayerPlayButton(doc) {
+      const selectors = [
+        '.xgplayer-start',
+        '.xgplayer-start-btn',
+        '.xgplayer-play',
+        '.xgplayer .xgplayer-start',
+        '.xgplayer-controls [class*="play"]',
+        '.prism-play-btn',
+        '[class*="xgplayer"] [class*="play"]',
+      ];
+      for (const selector of selectors) {
+        let els = [];
+        try {
+          els = [...doc.querySelectorAll(selector)];
+        } catch {}
+        const hit = els.find((el) => isVisible(el) && !isDisabled(el));
+        if (hit) return hit;
+      }
+      return null;
+    }
+
     async function watchVideo(videoInfo) {
       const video = videoInfo.video;
+      const videoDoc = videoInfo.doc;
       let info = readVideo(video);
       if (!info) throw new Error('无法读取视频状态');
 
-      showBubble(`发现视频：${info.duration ? '约 ' + Math.round(info.duration) + ' 秒' : '时长未知'}，正常速度播放`);
+      showBubble(`发现视频：${info.duration ? '约 ' + Math.round(info.duration) + ' 秒' : '时长加载中'}，默认 6 倍速播放`);
       console.log('[微伴UI] 视频开始', info);
 
       try {
         video.scrollIntoView({ block: 'center', inline: 'center', behavior: 'smooth' });
       } catch {}
-      await sleep(randInt(1000, 2200));
+      await sleep(randInt(600, 1400));
 
-      // 等元数据
+      // 等元数据；HLS/xgplayer 初始 duration 可能是 NaN/0
       const loadDeadline = Date.now() + 25000;
       while (info && info.readyState === 0 && Date.now() < loadDeadline) {
         await sleep(1000);
         info = readVideo(video);
       }
 
+      const applyRate = () => {
+        try {
+          if (Number(video.playbackRate) !== CONFIG.videoPlaybackRate) {
+            video.playbackRate = CONFIG.videoPlaybackRate;
+          }
+        } catch {}
+      };
+      applyRate();
+
       if (!info.ended) {
-        // 先做真实页面点击（由页面 DOM 事件模拟）
+        // 1) 先点视频画面
         try {
           await humanClick(video, '视频画面');
         } catch {}
-        await sleep(1800);
+        await sleep(1400);
         info = readVideo(video);
 
+        // 2) 点 xgplayer 自带的播放按钮/遮罩（这个课件用 #mse 初始化 xgplayer）
         if (info && info.paused && !info.ended) {
-          // 浏览器自动播放策略可能拦截脚本点击；这里只调用本地 play()，不改倍速、不静音、不跳进度
+          const playBtn = findPlayerPlayButton(videoDoc);
+          if (playBtn) {
+            showBubble('点击播放器播放按钮…');
+            try {
+              await humanClick(playBtn, 'xgplayer 播放按钮');
+            } catch {}
+            await sleep(1600);
+            info = readVideo(video);
+          }
+        }
+
+        // 3) 调用页面本地 video.play()（不改进度、不跳时间）
+        if (info && info.paused && !info.ended) {
           try {
             const p = video.play();
             if (p && p.catch) await p.catch(() => {});
           } catch {}
           await sleep(1800);
           info = readVideo(video);
+        }
+
+        // 4) 仍被自动播放策略拦截时，尝试静音后自动播放
+        if (info && info.paused && !info.ended) {
+          try {
+            video.muted = true;
+            video.volume = 0;
+            applyRate();
+            const p = video.play();
+            if (p && p.catch) await p.catch(() => {});
+          } catch {}
+          await sleep(1800);
+          info = readVideo(video);
+          if (info && !info.paused) {
+            showBubble('自动播放被浏览器限制，已静音并继续播放（6 倍速）');
+          }
         }
 
         if (info && info.paused && !info.ended) {
@@ -1352,15 +1422,18 @@
       if (!info) throw new Error('视频元素已消失');
       if (info.paused && !info.ended) throw new Error('视频没有开始播放');
 
-      showBubble('视频播放中：正常速度等待播放结束…');
+      applyRate();
+      showBubble(`视频播放中：默认 ${CONFIG.videoPlaybackRate} 倍速，等待播放结束…`);
       const maxWait = Math.max(
         CONFIG.maxCourseMinutes * 60 * 1000,
-        (info.duration || 600) * 1000 + 5 * 60 * 1000
+        ((info.duration || 600) / Math.max(1, CONFIG.videoPlaybackRate)) * 1000 + 5 * 60 * 1000
       );
       const begin = Date.now();
       let lastReport = 0;
       let lastKick = 0;
       let lastJitter = Date.now();
+      let lastProgressTime = Date.now();
+      let lastCurrentTime = info.currentTime;
 
       while (Date.now() - begin < maxWait) {
         if (!ACTIVE) {
@@ -1370,38 +1443,54 @@
         const ok = await guardCourseware();
         if (!ok) continue;
 
+        // xgplayer 在加载/切换清晰度时可能重置倍速，这里每轮检查一次
+        applyRate();
+
         info = readVideo(video);
         if (!info) throw new Error('视频元素已消失');
 
         if (info.ended || (info.duration > 0 && info.currentTime >= info.duration - 0.35)) {
-          showBubble(`视频已播放结束（${Math.round(info.currentTime)} / ${Math.round(info.duration)} 秒）`, 'ok');
-          await sleep(randInt(2500, 5500));
+          showBubble(`视频已播放结束（${formatPlaybackTime(info.currentTime)} / ${formatPlaybackTime(info.duration)}）`, 'ok');
+          await sleep(randInt(1500, 3000));
           return;
         }
 
-        // 中途暂停时只尝试继续播放，不改倍速/时间
-        if (info.paused && info.currentTime > 0.5 && Date.now() - lastKick > 15000) {
-          try {
-            const p = video.play();
-            if (p && p.catch) p.catch(() => {});
-          } catch {}
+        if (info.currentTime > lastCurrentTime + 0.05) {
+          lastCurrentTime = info.currentTime;
+          lastProgressTime = Date.now();
+        }
+
+        // 中途暂停时恢复播放，不改时间轴；不要对正在缓冲的视频点播放键，避免变成暂停
+        if (info.paused && Date.now() - lastKick > 10000) {
+          const playBtn = findPlayerPlayButton(videoDoc);
+          if (playBtn) {
+            await humanClick(playBtn, '播放器恢复播放').catch(() => {});
+          } else {
+            try {
+              const p = video.play();
+              if (p && p.catch) p.catch(() => {});
+            } catch {}
+          }
           lastKick = Date.now();
         }
 
-        if (Date.now() - lastReport > 60000) {
-          const pct = info.duration ? Math.round((info.currentTime / info.duration) * 100) : 0;
-          showBubble(
-            `视频播放中：${Math.round(info.currentTime)} 秒${info.duration ? ` / ${Math.round(info.duration)} 秒（${pct}%）` : ''}`
-          );
+        if (Date.now() - lastReport > 8000) {
+          const cur = formatPlaybackTime(info.currentTime);
+          if (info.duration > 0) {
+            const pct = Math.round((info.currentTime / info.duration) * 100);
+            showBubble(`视频播放中：${cur} / ${formatPlaybackTime(info.duration)}（${pct}%）· ${CONFIG.videoPlaybackRate}x`);
+          } else {
+            showBubble(`视频播放中：已播放 ${cur}（时长加载中）· ${CONFIG.videoPlaybackRate}x`);
+          }
           lastReport = Date.now();
         }
 
-        if (Date.now() - lastJitter > randInt(25000, 45000)) {
-          moveMouseSynthetically(videoInfo.doc);
+        if (Date.now() - lastJitter > randInt(20000, 35000)) {
+          moveMouseSynthetically(videoDoc);
           lastJitter = Date.now();
         }
 
-        await sleep(2000);
+        await sleep(1500);
       }
 
       throw new Error('等待视频播放结束超时');
@@ -1646,14 +1735,27 @@
     }
 
     async function handleFeedbackPage(state) {
-      if (!/page-(at|af)\d/.test(currentActiveClass())) return false;
+      const activeCls = currentActiveClass();
+      if (!/page-(at|af)\d/.test(activeCls)) return false;
       if (state.feedbackTried) return false;
       state.feedbackTried = true;
-      showBubble('答题反馈页：点击继续…');
-      await sleep(randInt(1500, 3200));
+
+      // 记住答错的选项，返回题目后换下一个选项，避免一直选同一个错误答案
+      if (/page-af\d/.test(activeCls) && state.lastQuiz) {
+        const group = state.lastQuiz.group;
+        if (!state.wrongAnswers) state.wrongAnswers = new Map();
+        const wrong = state.wrongAnswers.get(group) || new Set();
+        for (const value of state.lastQuiz.values || []) wrong.add(String(value).toUpperCase());
+        state.wrongAnswers.set(group, wrong);
+        state.lastQuiz = null;
+        showBubble(`答错反馈页：已记录错误选项，点击继续重试…`, 'warn');
+      } else {
+        showBubble('答题反馈页：点击继续…');
+      }
+      await sleep(randInt(1200, 2600));
       for (const selector of [
-        '.page-active .btn-at', '.page-active .btn-ce', '.page-active .question-continue',
-        '.page-active .btn-next', '.btn-at', '.btn-ce',
+        '.page-active .btn-at', '.page-active .btn-af', '.page-active .btn-ce', '.page-active .question-continue',
+        '.page-active .btn-next', '.btn-at', '.btn-af', '.btn-ce',
       ]) {
         const el = firstVisible(selector);
         if (el && !isDisabled(el)) {
@@ -1684,15 +1786,24 @@
       state.quizTried = true;
       const groupName = (items.find((x) => x.name) || {}).name || '';
       const answer = groupName && state.answers.choice[groupName] ? state.answers.choice[groupName].answers : [];
+      const wrong = state.wrongAnswers && groupName ? state.wrongAnswers.get(groupName) || new Set() : new Set();
+
       let targets = answer.length
         ? items.filter((it) => answer.some((a) => String(a).toUpperCase() === it.value.toUpperCase()))
         : [];
-      if (!targets.length) {
-        targets = [items[0]];
-        showBubble('微测验：未找到页面答案，先选择第一个选项。', 'warn');
-      } else {
+      if (targets.length) {
         showBubble(`微测验：按页面答案选择 ${answer.join(',')}`);
+      } else {
+        // 没有页面答案表时，按 UI 反馈试错：每次换一个还没答错过的选项
+        const untouched = items.filter((it) => !wrong.has(String(it.value).toUpperCase()));
+        targets = [untouched[0] || items[0]];
+        if (wrong.size) {
+          showBubble(`微测验：上次答错，改选下一个选项 ${targets[0].value}`);
+        } else {
+          showBubble('微测验：未找到页面答案，先选择第一个选项。', 'warn');
+        }
       }
+      state.lastQuiz = { group: groupName, values: targets.map((t) => t.value) };
 
       // 取消旧选项（多选）
       for (const it of items) {
@@ -2068,6 +2179,8 @@
         radioTried: false,
         feedbackTried: false,
         hotspotSubmitTried: false,
+        wrongAnswers: new Map(),
+        lastQuiz: null,
         lastMove: 0,
         answers: buildAnswerTables(),
       };

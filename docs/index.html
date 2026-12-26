@@ -6,7 +6,7 @@
     <title>安全微伴 · 页面点击版自动学习脚本</title>
     <meta
       name="description"
-      content="安全微伴页面点击版自动学习脚本：只通过页面点击和滚动操作，不调用接口，正常速度播放视频，页面动画停止后等待 3 秒，课程之间等待 5 秒。"
+      content="安全微伴页面点击版自动学习脚本：只通过页面点击和滚动操作，不调用接口，视频默认 6 倍速自动播放，页面动画停止后等待 3 秒，课程之间等待 5 秒。"
     />
     <style>
       :root {
@@ -90,8 +90,8 @@
           <div class="kicker">脚本猫 / Tampermonkey · 页面点击版</div>
           <h1>安全微伴<br /><span>自动学习脚本</span></h1>
           <p class="lead">
-            只模拟页面点击、展开、滚动和自动等待，不调用平台接口、不加速视频、不跳进度。
-            页面动画停止后等待 3 秒继续，课程之间等待 5 秒。
+            只模拟页面点击、展开、滚动和自动等待，不调用平台接口、不跳进度。
+            视频默认 6 倍速自动播放，页面动画停止后等待 3 秒继续，课程之间等待 5 秒。
           </p>
           <div class="actions">
             <a class="btn primary" href="https://github.com/BrocadeHutHost/weiban-ui-autoplay/raw/main/weiban-ui-autoplay.user.js">
@@ -131,8 +131,8 @@
         </article>
         <article class="feature">
           <div class="icon">🎬</div>
-          <h3>视频正常速度</h3>
-          <p>只点击播放并等待结束，不改倍速、不静音、不跳 currentTime。</p>
+          <h3>视频自动播放 · 6 倍速</h3>
+          <p>支持 xgplayer / HLS 播放器，自动点击播放按钮；被浏览器拦截时静音后继续，进度按真实视频时间显示。</p>
         </article>
         <article class="feature">
           <div class="icon">🛡️</div>
@@ -148,7 +148,7 @@
 
       <div class="note">
         建议先不要让脚本与旧的请求型“安全微伴助手”同时运行。窗口最小化可能导致浏览器节流，
-        请保持课程窗口在前台；视频仍按正常 1 倍速播放。
+        请保持课程窗口在前台；视频默认按 6 倍速自动播放。
       </div>
 
       <footer>
