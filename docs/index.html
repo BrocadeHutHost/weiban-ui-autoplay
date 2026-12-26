@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>安全微伴 · 页面点击版自动学习脚本</title>
+    <meta
+      name="description"
+      content="安全微伴页面点击版自动学习脚本：只通过页面点击和滚动操作，不调用接口，正常速度播放视频，页面动画停止后等待 3 秒，课程之间等待 5 秒。"
+    />
+    <style>
+      :root {
+        color-scheme: light dark;
+        --bg: #08111f;
+        --card: rgba(255, 255, 255, 0.06);
+        --border: rgba(148, 163, 184, 0.24);
+        --text: #e5e7eb;
+        --muted: #9ca3af;
+        --accent: #22c55e;
+        --accent-2: #38bdf8;
+        --warn: #f59e0b;
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        min-height: 100vh;
+        background:
+          radial-gradient(900px 500px at 15% 0%, rgba(56, 189, 248, 0.18), transparent 60%),
+          radial-gradient(800px 500px at 90% 10%, rgba(34, 197, 94, 0.14), transparent 55%),
+          var(--bg);
+        color: var(--text);
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+        line-height: 1.7;
+      }
+      .wrap { width: min(1080px, calc(100% - 36px)); margin: 0 auto; padding: 72px 0 56px; }
+      .hero { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(280px, 0.85fr); gap: 32px; align-items: center; }
+      .kicker {
+        display: inline-flex; align-items: center; gap: 8px;
+        padding: 6px 12px; border-radius: 999px; font-size: 12px; letter-spacing: 0.08em;
+        color: #bbf7d0; background: rgba(22, 163, 74, 0.16); border: 1px solid rgba(34, 197, 94, 0.35);
+      }
+      h1 { font-size: clamp(34px, 6vw, 60px); line-height: 1.12; margin: 20px 0 16px; letter-spacing: -0.03em; }
+      h1 span { color: var(--accent); }
+      .lead { color: #cbd5e1; font-size: 17px; margin: 0 0 26px; max-width: 720px; }
+      .actions { display: flex; flex-wrap: wrap; gap: 12px; }
+      .btn {
+        display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+        padding: 13px 22px; border-radius: 12px; text-decoration: none; font-weight: 700; font-size: 15px;
+        transition: transform 0.15s ease, opacity 0.15s ease;
+      }
+      .btn:hover { transform: translateY(-1px); }
+      .btn.primary { background: var(--accent); color: #052e16; box-shadow: 0 12px 30px rgba(34, 197, 94, 0.25); }
+      .btn.ghost { border: 1px solid var(--border); color: #e5e7eb; background: rgba(255,255,255,0.04); }
+      .card {
+        background: var(--card); border: 1px solid var(--border); border-radius: 18px;
+        padding: 22px; box-shadow: 0 22px 60px rgba(0,0,0,0.28);
+      }
+      .card h3 { margin: 0 0 12px; font-size: 15px; color: #f3f4f6; }
+      .steps { margin: 0; padding-left: 20px; color: #cbd5e1; }
+      .steps li { margin: 7px 0; }
+      .code {
+        display: block; margin-top: 10px; padding: 10px 12px; border-radius: 10px;
+        background: rgba(2, 6, 23, 0.72); border: 1px solid rgba(148, 163, 184, 0.2);
+        color: #93c5fd; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px;
+        overflow-wrap: anywhere;
+      }
+      .grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; margin-top: 48px; }
+      .feature { background: rgba(255,255,255,0.035); border: 1px solid var(--border); border-radius: 16px; padding: 20px; }
+      .feature .icon { font-size: 22px; margin-bottom: 8px; }
+      .feature h3 { margin: 0 0 6px; font-size: 16px; }
+      .feature p { margin: 0; color: var(--muted); font-size: 14px; }
+      .note {
+        margin-top: 32px; padding: 16px 18px; border-radius: 14px;
+        border: 1px solid rgba(245, 158, 11, 0.35); background: rgba(146, 64, 14, 0.16); color: #fde68a;
+        font-size: 14px;
+      }
+      footer { margin-top: 42px; color: var(--muted); font-size: 13px; display: flex; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+      footer a { color: #93c5fd; text-decoration: none; }
+      @media (max-width: 860px) {
+        .hero { grid-template-columns: 1fr; }
+        .grid { grid-template-columns: 1fr; }
+        .wrap { padding-top: 44px; }
+      }
+    </style>
+  </head>
+  <body>
+    <main class="wrap">
+      <section class="hero">
+        <div>
+          <div class="kicker">脚本猫 / Tampermonkey · 页面点击版</div>
+          <h1>安全微伴<br /><span>自动学习脚本</span></h1>
+          <p class="lead">
+            只模拟页面点击、展开、滚动和自动等待，不调用平台接口、不加速视频、不跳进度。
+            页面动画停止后等待 3 秒继续，课程之间等待 5 秒。
+          </p>
+          <div class="actions">
+            <a class="btn primary" href="https://github.com/BrocadeHutHost/weiban-ui-autoplay/raw/main/weiban-ui-autoplay.user.js">
+              安装到脚本猫
+            </a>
+            <a class="btn ghost" href="https://github.com/BrocadeHutHost/weiban-ui-autoplay">查看 GitHub 源码</a>
+          </div>
+        </div>
+
+        <aside class="card">
+          <h3>怎么用</h3>
+          <ol class="steps">
+            <li>先安装脚本猫（ScriptCat）或 Tampermonkey。</li>
+            <li>点击左侧“安装到脚本猫”，确认安装脚本。</li>
+            <li>打开安全微伴课程页面并手动登录、过登录验证码。</li>
+            <li>右下角点击“开始刷课”，窗口保持前台。</li>
+          </ol>
+          <span class="code">https://github.com/BrocadeHutHost/weiban-ui-autoplay/raw/main/weiban-ui-autoplay.user.js</span>
+        </aside>
+      </section>
+
+      <section class="grid">
+        <article class="feature">
+          <div class="icon">🖱️</div>
+          <h3>页面点击，不调接口</h3>
+          <p>课程卡片、翻页按钮、互动热点、微测验和完成弹窗都通过 DOM 点击/滚动触发。</p>
+        </article>
+        <article class="feature">
+          <div class="icon">⚡</div>
+          <h3>动画停止后 3 秒</h3>
+          <p>检测当前页动画和 DOM 变动，等页面稳定后再等 3 秒继续；每门课结束只等 5 秒。</p>
+        </article>
+        <article class="feature">
+          <div class="icon">🧩</div>
+          <h3>自动展开内容</h3>
+          <p>支持 p26bg、box*imgfile、dtfil 等可展开热点，优先点击已打开盒子里的可点内容。</p>
+        </article>
+        <article class="feature">
+          <div class="icon">🎬</div>
+          <h3>视频正常速度</h3>
+          <p>只点击播放并等待结束，不改倍速、不静音、不跳 currentTime。</p>
+        </article>
+        <article class="feature">
+          <div class="icon">🛡️</div>
+          <h3>验证码保留手动</h3>
+          <p>腾讯拼图/点选验证码出现时脚本暂停并提示，手动完成后自动继续。</p>
+        </article>
+        <article class="feature">
+          <div class="icon">⛔</div>
+          <h3>异常立即停止</h3>
+          <p>检测到“学习行为异常 / 账号暂停学习 / 701”立即停止，不在锁定期间继续操作。</p>
+        </article>
+      </section>
+
+      <div class="note">
+        建议先不要让脚本与旧的请求型“安全微伴助手”同时运行。窗口最小化可能导致浏览器节流，
+        请保持课程窗口在前台；视频仍按正常 1 倍速播放。
+      </div>
+
+      <footer>
+        <span>MIT License · 仅供学习与个人使用</span>
+        <a href="https://github.com/BrocadeHutHost">github.com/BrocadeHutHost</a>
+      </footer>
+    </main>
+  </body>
+</html>

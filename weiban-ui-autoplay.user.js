@@ -1,0 +1,2151 @@
+// ==UserScript==
+// @name         安全微伴 · 页面点击版自动学习（脚本猫）
+// @namespace    local.weiban.ui.autoplay
+// @version      1.1.0
+// @description  只通过页面点击/滚动自动学习安全微伴课程：不调用接口、不加速视频、正常倍速等待、人工验证码暂停、异常提示立即停止。
+// @author       local
+// @match        https://weiban.mycourse.cn/*
+// @match        https://mcwk.mycourse.cn/*
+// @match        https://wkzy.mycourse.cn/*
+// @match        https://moon.mycourse.cn/*
+// @run-at       document-idle
+// @grant        none
+// ==/UserScript==
+
+(function () {
+  'use strict';
+
+  // ───────────────────────────────────────────────────────────
+  // 基本配置（要更保守可把时间继续调大）
+  // ───────────────────────────────────────────────────────────
+  const CONFIG = {
+    // 页面动画停止后，再等 3 秒就继续（不再固定等 15~38 秒）
+    postAnimationWaitMs: 3000,
+    animationQuietMs: 600,
+    animationSettleTimeoutMs: 6000,
+    clickPauseMinMs: 250,
+    clickPauseMaxMs: 600,
+    courseGapMinMs: 5000,
+    courseGapMaxMs: 5000,
+    longBreakEvery: 0,
+    longBreakMinMs: 0,
+    longBreakMaxMs: 0,
+    maxCourseMinutes: 180,
+    manualVideoWaitMs: 30 * 60 * 1000,
+  };
+
+  const HOST = location.hostname.toLowerCase();
+  const IS_WEIBAN = HOST === 'weiban.mycourse.cn';
+  const IS_COURSE_DOMAIN = /(^|\.)mycourse\.cn$/.test(HOST) && !IS_WEIBAN;
+
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, Math.max(0, ms)));
+  const rand = (min, max) => min + Math.random() * (max - min);
+  const randInt = (min, max) => Math.floor(rand(min, max + 1));
+  const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
+  const cleanText = (value) => String(value || '').replace(/\s+/g, ' ').trim();
+
+  if (!IS_WEIBAN && !IS_COURSE_DOMAIN) return;
+
+  // ───────────────────────────────────────────────────────────
+  // DOM 工具
+  // ───────────────────────────────────────────────────────────
+  function isVisible(el) {
+    if (!el || !el.isConnected) return false;
+    try {
+      const rect = el.getBoundingClientRect();
+      if (rect.width < 2 || rect.height < 2) return false;
+      const style = getComputedStyle(el);
+      return (
+        style.display !== 'none' &&
+        style.visibility !== 'hidden' &&
+        style.visibility !== 'collapse' &&
+        Number(style.opacity) !== 0
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  function visibleAll(selector, root = document) {
+    try {
+      return [...root.querySelectorAll(selector)].filter(isVisible);
+    } catch {
+      return [];
+    }
+  }
+
+  function firstVisible(selector, root = document) {
+    return visibleAll(selector, root)[0] || null;
+  }
+
+  function isDisabled(el) {
+    if (!el) return true;
+    if (el.disabled) return true;
+    if (el.getAttribute && el.getAttribute('aria-disabled') === 'true') return true;
+    return /\bdisabled\b/.test(String(el.className || ''));
+  }
+
+  function dispatchMouseSequence(el) {
+    const doc = el.ownerDocument || document;
+    const win = doc.defaultView || window;
+    el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'smooth' });
+    const rect = el.getBoundingClientRect();
+    const clientX = rect.left + rect.width * rand(0.34, 0.66);
+    const clientY = rect.top + rect.height * rand(0.34, 0.66);
+    const base = {
+      bubbles: true,
+      cancelable: true,
+      view: win,
+      clientX,
+      clientY,
+      screenX: win.screenX + clientX,
+      screenY: win.screenY + clientY,
+      button: 0,
+    };
+
+    try {
+      if (win.PointerEvent) {
+        el.dispatchEvent(new win.PointerEvent('pointerover', { ...base, pointerId: 1, pointerType: 'mouse', isPrimary: true }));
+      }
+      el.dispatchEvent(new win.MouseEvent('mouseover', base));
+      if (win.PointerEvent) {
+        el.dispatchEvent(new win.PointerEvent('pointermove', { ...base, pointerId: 1, pointerType: 'mouse', isPrimary: true }));
+      }
+      el.dispatchEvent(new win.MouseEvent('mousemove', base));
+    } catch {}
+
+    setTimeout(() => {
+      try {
+        if (win.PointerEvent) {
+          el.dispatchEvent(new win.PointerEvent('pointerdown', { ...base, pointerId: 1, pointerType: 'mouse', isPrimary: true, buttons: 1 }));
+        }
+        el.dispatchEvent(new win.MouseEvent('mousedown', { ...base, buttons: 1 }));
+      } catch {}
+    }, randInt(70, 160));
+
+    setTimeout(() => {
+      try {
+        if (win.PointerEvent) {
+          el.dispatchEvent(new win.PointerEvent('pointerup', { ...base, pointerId: 1, pointerType: 'mouse', isPrimary: true, buttons: 0 }));
+        }
+        el.dispatchEvent(new win.MouseEvent('mouseup', { ...base, buttons: 0 }));
+      } catch {}
+    }, randInt(170, 300));
+
+    setTimeout(() => {
+      try {
+        el.click();
+      } catch {}
+    }, randInt(320, 460));
+  }
+
+  async function humanClick(el, label = '') {
+    if (!el) throw new Error('要点击的元素不存在');
+    el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'smooth' });
+    await sleep(randInt(350, 800));
+    dispatchMouseSequence(el);
+    await sleep(randInt(350, 650));
+    if (label) console.log('[微伴UI] 点击：' + label);
+  }
+
+  async function moveMouseSynthetically(targetDoc = document) {
+    try {
+      const win = targetDoc.defaultView || window;
+      const x = win.innerWidth * rand(0.25, 0.75);
+      const y = win.innerHeight * rand(0.25, 0.75);
+      const evt = new win.MouseEvent('mousemove', {
+        bubbles: true,
+        cancelable: true,
+        view: win,
+        clientX: x,
+        clientY: y,
+        screenX: win.screenX + x,
+        screenY: win.screenY + y,
+      });
+      (targetDoc.elementFromPoint(x, y) || targetDoc.documentElement).dispatchEvent(evt);
+    } catch {}
+  }
+
+  function isCaptchaVisibleInDoc(doc) {
+    try {
+      const win = doc.defaultView;
+      if (!win) return false;
+      const visible = (el) => {
+        if (!el) return false;
+        const rect = el.getBoundingClientRect();
+        if (rect.width < 2 || rect.height < 2) return false;
+        const style = win.getComputedStyle(el);
+        return style.display !== 'none' && style.visibility !== 'hidden' && Number(style.opacity) !== 0;
+      };
+
+      // 关键：不能只看元素“存在且非 display:none”。
+      // 平台可能在顶层页面预加载/遗留验证码容器，而用户实际只看到课程 iframe。
+      // 这里要求验证码中心点确实位于最上层（elementFromPoint 命中它或它的子元素），
+      // 才认为用户现在能看到并手动完成验证码。
+      const isTopmostAt = (el, rect) => {
+        const points = [
+          [0.5, 0.5],
+          [0.35, 0.35],
+          [0.65, 0.65],
+        ];
+        for (const [rx, ry] of points) {
+          const x = rect.left + rect.width * rx;
+          const y = rect.top + rect.height * ry;
+          if (x < 0 || y < 0 || x > win.innerWidth || y > win.innerHeight) continue;
+          let topEl = null;
+          try {
+            topEl = doc.elementFromPoint(x, y);
+          } catch {}
+          if (!topEl) continue;
+          if (topEl === el || el.contains(topEl) || topEl.contains(el)) return true;
+        }
+        return false;
+      };
+
+      const candidates = [...doc.querySelectorAll(
+        '#tCaptchaDyContent, #tcaptcha_transform_dy, .tencent-captcha-dy__warp, ' +
+          '.tencent-captcha-dy__full-header-wrap, iframe[src*="captcha"], iframe[src*="turing"]'
+      )];
+
+      for (const el of candidates) {
+        if (!visible(el)) continue;
+        const rect = el.getBoundingClientRect();
+        // 真正的验证码弹层/iframe 通常是有一定面积的；过滤预加载的小节点
+        const isCaptchaIframe = el.tagName === 'IFRAME';
+        if (!isCaptchaIframe && (rect.width < 180 || rect.height < 80)) continue;
+        // 必须与当前视口相交
+        if (
+          rect.bottom <= 0 ||
+          rect.right <= 0 ||
+          rect.top >= win.innerHeight ||
+          rect.left >= win.innerWidth
+        ) {
+          continue;
+        }
+        if (!isTopmostAt(el, rect)) continue;
+        // 进一步确认页面上存在验证码提示文字
+        const text = doc.body ? doc.body.innerText || '' : '';
+        if (/拖动下方拼图完成验证|安全验证|请完成验证/.test(text)) return true;
+      }
+
+      return false;
+    } catch {
+      return false;
+    }
+  }
+
+  function bodyHasAbnormalText(doc) {
+    try {
+      const text = doc.body ? doc.body.innerText.slice(0, 6000) : '';
+      return /系统检测到你的学习行为异常|账号将暂停学习|学习行为异常.*暂停/.test(text) ||
+        /Status:\s*701\b|请求失败!\s*Status:\s*701/i.test(text);
+    } catch {
+      return false;
+    }
+  }
+
+  function getAccessibleDocs(rootWin = window, depth = 0) {
+    const docs = [];
+    try {
+      if (rootWin.document) docs.push({ win: rootWin, doc: rootWin.document });
+    } catch {
+      return docs;
+    }
+    if (depth >= 2) return docs;
+    let count = 0;
+    try {
+      count = rootWin.frames.length;
+    } catch {}
+    for (let i = 0; i < count; i++) {
+      try {
+        const child = rootWin.frames[i];
+        if (child && child.document) docs.push(...getAccessibleDocs(child, depth + 1));
+      } catch {}
+    }
+    return docs;
+  }
+
+  // ───────────────────────────────────────────────────────────
+  // 小浮层：脚本猫状态显示 / iframe 内提示
+  // ───────────────────────────────────────────────────────────
+  function createShadowHost(cssText) {
+    const host = document.createElement('div');
+    host.style.cssText =
+      'position:fixed;z-index:2147483647;pointer-events:none;';
+    const shadow = host.attachShadow({ mode: 'open' });
+    const style = document.createElement('style');
+    style.textContent = cssText;
+    shadow.appendChild(style);
+    document.documentElement.appendChild(host);
+    return { host, shadow };
+  }
+
+  function createWeibanPanel(onToggle, onReset) {
+    const { host, shadow } = createShadowHost(`
+      :host { all: initial; }
+      .panel {
+        pointer-events: auto;
+        width: 310px;
+        box-sizing: border-box;
+        padding: 12px 13px 11px;
+        border-radius: 14px;
+        background: #111827;
+        color: #f9fafb;
+        box-shadow: 0 12px 36px rgba(0,0,0,.32);
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+        font-size: 13px;
+        line-height: 1.5;
+        border: 1px solid rgba(255,255,255,.12);
+      }
+      .title { display:flex; align-items:center; justify-content:space-between; font-weight:700; font-size:14px; margin-bottom:6px; }
+      .badge { font-size:11px; font-weight:500; color:#9ca3af; }
+      .status { min-height:42px; color:#d1d5db; word-break:break-word; }
+      .row { display:flex; gap:8px; margin-top:10px; }
+      button {
+        border:0; border-radius:8px; padding:8px 12px; font-size:13px; font-weight:600;
+        cursor:pointer; font-family:inherit;
+      }
+      #toggle { flex:1; background:#22c55e; color:#052e16; }
+      #toggle.running { background:#f59e0b; color:#451a03; }
+      #reset { background:#374151; color:#e5e7eb; }
+      button:active { transform:translateY(1px); }
+      .hint { margin-top:8px; font-size:11px; color:#9ca3af; }
+    `);
+    host.style.right = '16px';
+    host.style.bottom = '16px';
+    host.id = 'wb-ui-helper-panel';
+
+    const panel = document.createElement('div');
+    panel.className = 'panel';
+    panel.innerHTML = `
+      <div class="title"><span>安全微伴 · 页面点击版</span><span class="badge">脚本猫</span></div>
+      <div class="status" id="status">正在初始化…</div>
+      <div class="row">
+        <button id="toggle" type="button">开始刷课</button>
+        <button id="reset" type="button">重置</button>
+      </div>
+      <div class="hint">登录/拼图请手动完成；窗口保持前台。</div>
+    `;
+    shadow.appendChild(panel);
+
+    const statusEl = panel.querySelector('#status');
+    const toggleBtn = panel.querySelector('#toggle');
+    toggleBtn.addEventListener('click', () => onToggle());
+    panel.querySelector('#reset').addEventListener('click', () => onReset());
+
+    return {
+      host,
+      setStatus(text) {
+        statusEl.textContent = text;
+      },
+      setRunning(running) {
+        toggleBtn.classList.toggle('running', running);
+        toggleBtn.textContent = running ? '暂停刷课' : '开始刷课';
+      },
+    };
+  }
+
+  function createCourseBubble() {
+    const { host, shadow } = createShadowHost(`
+      :host { all: initial; }
+      .bubble {
+        pointer-events: none;
+        max-width: 760px;
+        box-sizing: border-box;
+        padding: 8px 14px;
+        border-radius: 999px;
+        background: rgba(17,24,39,.92);
+        color: #f9fafb;
+        box-shadow: 0 6px 22px rgba(0,0,0,.25);
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+        font-size: 13px;
+        line-height: 1.4;
+        text-align: center;
+        border: 1px solid rgba(255,255,255,.14);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .bubble.warn { background: rgba(146,64,14,.95); }
+      .bubble.ok { background: rgba(6,95,70,.95); }
+      .bubble.err { background: rgba(127,29,29,.96); }
+    `);
+    host.style.top = '10px';
+    host.style.left = '50%';
+    host.style.transform = 'translateX(-50%)';
+    host.style.maxWidth = '90vw';
+
+    const bubble = document.createElement('div');
+    bubble.className = 'bubble';
+    bubble.textContent = '安全微伴页面点击版已加载';
+    shadow.appendChild(bubble);
+    host.style.display = 'none';
+
+    return {
+      host,
+      set(text, tone = '') {
+        bubble.textContent = text;
+        bubble.className = 'bubble' + (tone ? ' ' + tone : '');
+        host.style.display = 'block';
+      },
+      hide() {
+        host.style.display = 'none';
+      },
+    };
+  }
+
+  // ═══════════════════════════════════════════════════════════
+  // 1) weiban.mycourse.cn：课程列表 + 父页面调度
+  // ═══════════════════════════════════════════════════════════
+  if (IS_WEIBAN) {
+    initWeibanPage();
+  }
+
+  function initWeibanPage() {
+    const RUN_KEY = 'WEIBAN_UI_RUN_V1';
+    const ATTEMPT_KEY = 'WEIBAN_UI_ATTEMPTED_V1';
+    const PROJECT_KEY = 'WEIBAN_UI_PROJECT_V1';
+    const COMPLETED_KEY = 'WEIBAN_UI_COMPLETED_V1';
+    const COOLDOWN_KEY = 'WEIBAN_UI_COOLDOWN_V1';
+
+    const safeParse = (raw, fallback) => {
+      try {
+        const value = JSON.parse(raw);
+        return value ?? fallback;
+      } catch {
+        return fallback;
+      }
+    };
+
+    const S = {
+      running: sessionStorage.getItem(RUN_KEY) === '1',
+      phase: 'idle', // idle | scan | waitingCourse | returning | resting
+      busy: false,
+      attempted: new Set(safeParse(sessionStorage.getItem(ATTEMPT_KEY) || '[]', [])),
+      currentCourse: '',
+      phaseAt: Date.now(),
+      doneAt: 0,
+      cooldownUntil: Number(sessionStorage.getItem(COOLDOWN_KEY) || 0) || 0,
+      completed: Number(sessionStorage.getItem(COMPLETED_KEY) || 0) || 0,
+      project: safeParse(sessionStorage.getItem(PROJECT_KEY) || 'null', null),
+      lastReturnTry: 0,
+      lastPing: 0,
+      lastStatusAt: 0,
+      childCaptcha: false,
+      abnormal: false,
+      panel: null,
+    };
+
+    // 从 hash 里保存 projectId / projectType，兼容 #@command:course 与 #/course 两种入口
+    (function captureProjectFromUrl() {
+      try {
+        const hash = location.hash || '';
+        const qIndex = hash.indexOf('?');
+        if (qIndex < 0) return;
+        const params = new URLSearchParams(hash.slice(qIndex + 1));
+        const projectId = params.get('projectId');
+        if (!projectId) return;
+        const projectType = params.get('projectType') || 'special';
+        const project = { projectId, projectType };
+        if (JSON.stringify(project) !== JSON.stringify(S.project)) {
+          S.project = project;
+          sessionStorage.setItem(PROJECT_KEY, JSON.stringify(project));
+        }
+      } catch {}
+    })();
+
+    const listHash = () => {
+      if (!S.project) return '#/course';
+      return `#/course?projectId=${encodeURIComponent(S.project.projectId)}&projectType=${encodeURIComponent(S.project.projectType)}`;
+    };
+
+    const listUrl = () => location.origin + '/' + listHash();
+
+    const isLoginPage = () => {
+      if (/^#\/login/i.test(location.hash)) return true;
+      const inputs = visibleAll('input');
+      const text = cleanText(document.body ? document.body.innerText.slice(0, 1200) : '');
+      return inputs.length > 0 && /登录|账号|密码/.test(text);
+    };
+
+    const isOnListRoute = () => /^#\/course(?:\?|$)/.test(location.hash || '');
+    const isOnDetailRoute = () => /^#\/course\/detail/.test(location.hash || '');
+    const isOnCommentRoute = () => /#\/wk\/comment/i.test(location.hash || '');
+    const isOnCommandCourseRoute = () => /^#@?\/?command:course/i.test(location.hash || '') || /^#@command:course/i.test(location.hash || '');
+
+    function courseListVisible() {
+      return (
+        visibleAll('.van-tab').some((el) => /课程|必修|选修|学习|考试/.test(cleanText(el.innerText))) &&
+        true
+      ) || visibleAll('.img-texts-item').length > 0;
+    }
+
+    function topCaptchaVisible() {
+      return isCaptchaVisibleInDoc(document);
+    }
+
+    function topAbnormalDetected() {
+      if (/access-denial/i.test(location.href) || /status=701\b/i.test(location.href)) return true;
+      return bodyHasAbnormalText(document);
+    }
+
+    function setStatus(text) {
+      S.lastStatusAt = Date.now();
+      if (S.panel) S.panel.setStatus(text);
+    }
+
+    function syncPanel() {
+      if (!S.panel) return;
+      S.panel.setRunning(S.running);
+    }
+
+    function saveAttempted() {
+      sessionStorage.setItem(ATTEMPT_KEY, JSON.stringify([...S.attempted]));
+    }
+
+    function hardStop(reason) {
+      S.running = false;
+      sessionStorage.setItem(RUN_KEY, '0');
+      S.abnormal = true;
+      syncPanel();
+      setStatus(reason);
+      broadcastToCourseFrames({ type: 'WEIBAN_UI_STOP' });
+    }
+
+    function toggleRunning() {
+      if (S.running) {
+        S.running = false;
+        sessionStorage.setItem(RUN_KEY, '0');
+        syncPanel();
+        setStatus('已暂停。点击“开始刷课”继续。');
+        broadcastToCourseFrames({ type: 'WEIBAN_UI_STOP' });
+        return;
+      }
+
+      S.abnormal = false;
+      S.running = true;
+      sessionStorage.setItem(RUN_KEY, '1');
+      syncPanel();
+      S.phase = 'idle';
+      S.phaseAt = Date.now();
+
+      if (!isOnListRoute() && !isOnDetailRoute() && !isOnCommentRoute()) {
+        if (S.project) {
+          location.hash = listHash();
+        } else if (!isOnCommandCourseRoute()) {
+          setStatus('请先打开某个项目的课程列表，再点击开始。');
+          S.running = false;
+          sessionStorage.setItem(RUN_KEY, '0');
+          syncPanel();
+          return;
+        }
+      }
+
+      setStatus('已开始，正在等待课程列表 / 登录完成…');
+      // 如果暂停时正停留在课件页，立即通知课件继续；有可见验证码时等验证通过后再恢复
+      if (!topCaptchaVisible()) {
+        broadcastToCourseFrames({ type: 'WEIBAN_UI_RUN' });
+      }
+      setTimeout(tick, 500);
+    }
+
+    function resetProgress() {
+      S.running = false;
+      S.abnormal = false;
+      sessionStorage.setItem(RUN_KEY, '0');
+      S.attempted.clear();
+      S.currentCourse = '';
+      S.completed = 0;
+      S.phase = 'idle';
+      S.cooldownUntil = 0;
+      sessionStorage.removeItem(ATTEMPT_KEY);
+      sessionStorage.removeItem(COMPLETED_KEY);
+      sessionStorage.removeItem(COOLDOWN_KEY);
+      syncPanel();
+      setStatus('已重置进度。点击“开始刷课”重新扫描。');
+      broadcastToCourseFrames({ type: 'WEIBAN_UI_STOP' });
+    }
+
+    function isCourseOrigin(origin) {
+      try {
+        const host = new URL(origin).hostname.toLowerCase();
+        return /(^|\.)mycourse\.cn$/.test(host) && host !== 'weiban.mycourse.cn';
+      } catch {
+        return false;
+      }
+    }
+
+    function courseIframes() {
+      const out = [];
+      for (const iframe of document.querySelectorAll('iframe')) {
+        if (!iframe.src) continue;
+        try {
+          const url = new URL(iframe.src, location.href);
+          if (isCourseOrigin(url.origin)) out.push({ iframe, url });
+        } catch {}
+      }
+      return out;
+    }
+
+    function broadcastToCourseFrames(message) {
+      for (const { iframe, url } of courseIframes()) {
+        try {
+          iframe.contentWindow.postMessage(message, url.origin);
+        } catch {}
+      }
+    }
+
+    function pingCourseFrames() {
+      if (Date.now() - S.lastPing < 1800) return;
+      S.lastPing = Date.now();
+      broadcastToCourseFrames({ type: 'WEIBAN_UI_RUN' });
+    }
+
+    // 子页面（mcwk）通过 postMessage 与父页面通信
+    window.addEventListener('message', (event) => {
+      if (!isCourseOrigin(event.origin)) return;
+      const data = event.data;
+      if (!data || typeof data !== 'object') return;
+
+      if (data.type === 'WEIBAN_UI_READY') {
+        if (S.running) {
+          try {
+            event.source && event.source.postMessage({ type: 'WEIBAN_UI_RUN' }, event.origin);
+          } catch {}
+        }
+        return;
+      }
+
+      if (data.type === 'WEIBAN_UI_CAPTCHA_START') {
+        S.childCaptcha = true;
+        setStatus('课件页出现安全验证：请到课件里手动完成拼图，脚本暂停中。');
+        return;
+      }
+
+      if (data.type === 'WEIBAN_UI_CAPTCHA_END') {
+        S.childCaptcha = false;
+        setStatus('验证已通过，继续学习。');
+        return;
+      }
+
+      if (data.type === 'WEIBAN_UI_STATUS') {
+        if (S.running && data.text) setStatus(String(data.text));
+        return;
+      }
+
+      if (data.type === 'WEIBAN_UI_ABNORMAL') {
+        hardStop('课件页检测到“学习行为异常 / 701”，脚本已停止。');
+        return;
+      }
+
+      if (data.type === 'WEIBAN_UI_COURSE_DONE') {
+        if (!S.running) return;
+        if (S.phase === 'returning') return;
+        if (S.phase !== 'waitingCourse') return;
+        S.doneAt = Date.now();
+        S.phase = 'returning';
+        S.phaseAt = Date.now();
+        setStatus(`《${S.currentCourse || '当前课程'}》学习完成，准备返回列表…`);
+      }
+    });
+
+    // 简化版 findNextCourse：全部通过 DOM 查找，不接触接口
+    async function findNextCourseDom() {
+      const tabs = visibleAll('.van-tab').filter((el) =>
+        /课程|必修|选修|学习|考试/.test(cleanText(el.innerText))
+      );
+
+      for (const tab of tabs) {
+        if (S.phase !== 'scan' || !S.running) return null;
+        const tabText = cleanText(tab.innerText);
+        if (/考试/.test(tabText)) continue;
+
+        if (!tab.classList.contains('van-tab--active')) {
+          setStatus(`切换标签：${tabText}`);
+          await humanClick(tab, `标签 ${tabText}`);
+          await sleep(randInt(1500, 2800));
+        }
+
+        // 等待标签数据渲染
+        for (let w = 0; w < 12; w++) {
+          if (visibleAll('.img-texts-item, .van-collapse-item, .van-list__finished-text').length) break;
+          await sleep(500);
+        }
+
+        const pick = (root) => {
+          const items = visibleAll('.img-texts-item:not(.passed)', root);
+          for (const el of items) {
+            const titleEl = el.querySelector('h5.title') || el.querySelector('.title');
+            const name = cleanText(titleEl ? titleEl.textContent : el.textContent).slice(0, 120);
+            if (!name || S.attempted.has(name)) continue;
+            return { el, name };
+          }
+          return null;
+        };
+
+        // 平铺模式
+        let picked = pick(document);
+        if (picked) return picked;
+
+        // 折叠分类模式
+        const cats = visibleAll('.van-collapse-item');
+        for (const cat of cats) {
+          if (S.phase !== 'scan' || !S.running) return null;
+          const title = cat.querySelector('.van-collapse-item__title');
+          if (!title || !isVisible(title)) continue;
+          const titleText = cleanText(title.innerText);
+          const countMatch = titleText.match(/(\d+)\s*\/\s*(\d+)/);
+          // 没有“已完成/总数”的折叠项一般是“学习目标”，跳过
+          if (!countMatch) continue;
+          if (Number(countMatch[1]) >= Number(countMatch[2])) continue;
+
+          const content = cat.querySelector('.van-collapse-item__content');
+          if (!content || !isVisible(content)) {
+            setStatus(`展开分类：${titleText}`);
+            await humanClick(title, `分类 ${titleText}`);
+            await sleep(randInt(1600, 3000));
+          }
+
+          for (let w = 0; w < 12; w++) {
+            picked = pick(cat);
+            if (picked) return picked;
+            await sleep(500);
+          }
+        }
+
+        // 分页列表：轻轻向下滚一下，等待 van-list 加载
+        const before = document.querySelectorAll('.img-texts-item').length;
+        window.scrollBy({ top: 900, behavior: 'smooth' });
+        await sleep(1800);
+        if (document.querySelectorAll('.img-texts-item').length > before) {
+          picked = pick(document);
+          if (picked) return picked;
+        }
+      }
+
+      return null;
+    }
+
+    function navToCourseList(reason = '') {
+      if (Date.now() - S.lastReturnTry < 4500) return;
+      S.lastReturnTry = Date.now();
+      const reasonText = reason ? `（${reason}）` : '';
+      console.log('[微伴UI] 返回课程列表' + reasonText);
+
+      if (courseListVisible()) return;
+
+      // 优先按浏览器后退，保留原有标签/分类状态
+      if (isOnDetailRoute() || isOnCommentRoute()) {
+        window.history.back();
+        return;
+      }
+
+      if (S.project) {
+        location.hash = listHash();
+        return;
+      }
+
+      location.href = listUrl();
+    }
+
+    async function handleCommentPage() {
+      if (!isOnCommentRoute()) return false;
+      const back = firstVisible('.comment-footer-button');
+      if (back) {
+        setStatus('正在返回课程列表…');
+        await humanClick(back, '结算页返回列表');
+        await sleep(randInt(2200, 3600));
+        S.phase = 'returning';
+        return true;
+      }
+      setStatus('已进入课程结算页，等待“返回列表”按钮…');
+      await sleep(1200);
+      return true;
+    }
+
+    async function finishReturn() {
+      const old = S.currentCourse;
+      S.completed += 1;
+      sessionStorage.setItem(COMPLETED_KEY, String(S.completed));
+
+      let gap = randInt(CONFIG.courseGapMinMs, CONFIG.courseGapMaxMs);
+      let longBreak = false;
+      if (CONFIG.longBreakEvery > 0 && S.completed > 0 && S.completed % CONFIG.longBreakEvery === 0) {
+        gap += randInt(CONFIG.longBreakMinMs, CONFIG.longBreakMaxMs);
+        longBreak = true;
+      }
+
+      S.cooldownUntil = Date.now() + gap;
+      sessionStorage.setItem(COOLDOWN_KEY, String(S.cooldownUntil));
+      S.phase = 'resting';
+      S.phaseAt = Date.now();
+      S.currentCourse = '';
+      S.lastReturnTry = 0;
+      setStatus(
+        `《${old || '课程'}》已完成（累计 ${S.completed} 门）。${longBreak ? '长休息' : '休息'} ${Math.round(gap / 1000)} 秒…`
+      );
+    }
+
+    async function ensureOnList() {
+      if (isLoginPage()) {
+        if (Date.now() - S.lastStatusAt > 15000) {
+          setStatus('请先在浏览器里手动登录并完成登录验证码，脚本会等待。');
+        }
+        await sleep(1200);
+        return false;
+      }
+
+      if (courseListVisible()) return true;
+
+      if (S.phase === 'waitingCourse' && !courseListVisible()) return false;
+
+      if (S.project && Date.now() - S.phaseAt > 2500) {
+        if (isOnCommandCourseRoute() || (!isOnListRoute() && !isOnDetailRoute() && !isOnCommentRoute())) {
+          setStatus('打开课程列表…');
+          location.hash = listHash();
+          await sleep(2200);
+        }
+      }
+
+      return courseListVisible();
+    }
+
+    async function tick() {
+      if (!S.running || S.busy) return;
+      S.busy = true;
+      try {
+        if (topAbnormalDetected()) {
+          hardStop('检测到“学习行为异常 / 账号暂停学习 / 701”，脚本已停止。');
+          return;
+        }
+
+        if (topCaptchaVisible()) {
+          if (Date.now() - S.lastStatusAt > 4000) {
+            setStatus('检测到安全验证：请在页面中手动完成拼图，脚本暂停等待。');
+          }
+          return;
+        }
+
+        if (isLoginPage()) {
+          if (Date.now() - S.lastStatusAt > 15000) {
+            setStatus('请先在浏览器里手动登录并完成登录验证码，脚本会等待。');
+          }
+          return;
+        }
+
+        if (S.phase === 'idle') {
+          if (isOnCommentRoute()) S.phase = 'returning';
+          else if (isOnDetailRoute()) S.phase = 'waitingCourse';
+          else if (S.cooldownUntil > Date.now()) S.phase = 'resting';
+          else if (courseListVisible()) S.phase = 'scan';
+          else S.phase = 'scan';
+          S.phaseAt = Date.now();
+        }
+
+        if (S.phase === 'returning' || (S.phase === 'waitingCourse' && isOnCommentRoute())) {
+          if (await handleCommentPage()) {
+            if (courseListVisible()) await finishReturn();
+            return;
+          }
+
+          if (courseListVisible()) {
+            await finishReturn();
+            return;
+          }
+
+          // 完成后至少先等 3~6 秒，再后退
+          if (S.doneAt && Date.now() - S.doneAt < randInt(3000, 6000)) {
+            setStatus(`《${S.currentCourse || '当前课程'}》完成，等待页面结算…`);
+            return;
+          }
+
+          if (Date.now() - S.lastReturnTry > 5000) {
+            S.lastReturnTry = Date.now();
+            if (S.phase === 'returning' || isOnDetailRoute() || !courseListVisible()) {
+              setStatus('返回课程列表…');
+              window.history.back();
+            }
+          }
+
+          if (S.phase === 'returning' && Date.now() - S.phaseAt > 22000 && S.project) {
+            setStatus('后退未回到列表，重新打开课程列表…');
+            location.hash = listHash();
+            S.phaseAt = Date.now();
+          }
+          return;
+        }
+
+        if (S.phase === 'waitingCourse') {
+          if (courseListVisible()) {
+            await finishReturn();
+            return;
+          }
+
+          if (!isOnDetailRoute() && !courseIframes().length) {
+            if (Date.now() - S.phaseAt > 8000) {
+              if (S.currentCourse) {
+                S.attempted.delete(S.currentCourse);
+                saveAttempted();
+              }
+              S.currentCourse = '';
+              S.phase = 'scan';
+              setStatus('进入课程失败，重新尝试选择课程…');
+            }
+            return;
+          }
+
+          pingCourseFrames();
+
+          if (Date.now() - S.phaseAt > 4 * 60 * 60 * 1000) {
+            setStatus('等待课件完成超时，请检查课件页面。');
+          } else if (Date.now() - S.lastStatusAt > 12000) {
+            setStatus(`正在学习：${S.currentCourse || '当前课程'}（保持窗口在前台，验证码需手动完成）`);
+            await sleep(800);
+          }
+          return;
+        }
+
+        if (S.phase === 'resting') {
+          if (Date.now() < S.cooldownUntil) {
+            const sec = Math.ceil((S.cooldownUntil - Date.now()) / 1000);
+            if (Date.now() - S.lastStatusAt > 5000) {
+              setStatus(`《${S.currentCourse || '上一门'}》已完成。休息中，约 ${sec} 秒后继续下一门…`);
+            }
+            return;
+          }
+          S.phase = 'scan';
+          S.phaseAt = Date.now();
+        }
+
+        if (S.phase === 'scan') {
+          const ready = await ensureOnList();
+          if (!ready) return;
+
+          if (S.attempted.size > 0 && Date.now() - S.phaseAt > 1) {
+            S.phaseAt = Date.now();
+          }
+
+          setStatus('正在扫描未完成课程…');
+          const course = await findNextCourseDom();
+          if (!course) {
+            setStatus(`没有发现新的未完成课程（本次已尝试 ${S.attempted.size} 门）。`);
+            S.running = false;
+            sessionStorage.setItem(RUN_KEY, '0');
+            syncPanel();
+            return;
+          }
+
+          S.attempted.add(course.name);
+          saveAttempted();
+          S.currentCourse = course.name;
+          S.phase = 'waitingCourse';
+          S.phaseAt = Date.now();
+          S.doneAt = 0;
+          setStatus(`点击进入课程：${course.name}`);
+          console.log('[微伴UI] 进入课程：' + course.name);
+
+          await humanClick(course.el, `课程 ${course.name}`);
+          await sleep(randInt(1400, 2600));
+
+          if (courseListVisible() && !isOnDetailRoute() && !courseIframes().length) {
+            // 点击未生效：把课程放回去，下次再试
+            S.attempted.delete(course.name);
+            saveAttempted();
+            S.currentCourse = '';
+            S.phase = 'scan';
+            setStatus('点击课程后页面没有变化，稍后重试。');
+            await sleep(randInt(3000, 6000));
+          }
+          return;
+        }
+      } catch (err) {
+        console.error('[微伴UI] 循环异常：', err);
+        setStatus('脚本异常：' + (err && err.message ? err.message : String(err)));
+        await sleep(2000);
+      } finally {
+        S.busy = false;
+      }
+    }
+
+    // 初始化 UI 与循环
+    S.panel = createWeibanPanel(toggleRunning, resetProgress);
+    S.panel.setRunning(S.running);
+
+    if (S.running) {
+      setStatus('检测到上次运行状态，自动继续…');
+    } else {
+      setStatus('已加载。登录后点击“开始刷课”。');
+    }
+
+    // 自动根据当前路由初始化 phase
+    if (S.running) {
+      if (isOnCommentRoute()) S.phase = 'returning';
+      else if (isOnDetailRoute()) S.phase = 'waitingCourse';
+      else if (S.cooldownUntil > Date.now()) S.phase = 'resting';
+      else S.phase = 'scan';
+      S.phaseAt = Date.now();
+    }
+
+    window.addEventListener('hashchange', () => {
+      if (!S.running) return;
+      if (isOnDetailRoute()) {
+        S.phase = 'waitingCourse';
+        S.phaseAt = Date.now();
+      } else if (isOnCommentRoute()) {
+        S.phase = 'returning';
+        S.phaseAt = Date.now();
+      } else if (courseListVisible() && S.phase === 'returning') {
+        // tick 会处理
+      }
+      setTimeout(tick, 300);
+    });
+
+    setInterval(tick, 1000);
+    setTimeout(tick, 1200);
+  }
+
+  // ═══════════════════════════════════════════════════════════
+  // 2) 课件域名（mcwk / wkzy / moon ...）：视频、图文、互动页
+  // ═══════════════════════════════════════════════════════════
+  if (IS_COURSE_DOMAIN) {
+    initCourseware();
+  }
+
+  function initCourseware() {
+    // 嵌套的同源 iframe（例如 videoPlayer.html）不跑完整状态机，由最上层课件 frame 处理
+    function parentIsSameCourseware() {
+      if (window.top === window) return false;
+      try {
+        const parentHost = String(window.parent.location.hostname || '').toLowerCase();
+        return /(^|\.)mycourse\.cn$/.test(parentHost) && parentHost !== 'weiban.mycourse.cn';
+      } catch {
+        return false;
+      }
+    }
+
+    if (parentIsSameCourseware()) return;
+
+    const isTop = window.top === window;
+    const weibanOrigin = 'https://weiban.mycourse.cn';
+    const isWeibanCourse = (() => {
+      try {
+        const q = new URLSearchParams(location.search);
+        return (
+          q.get('weiban') === 'weiban' ||
+          q.has('userProjectId') ||
+          /weiban\.mycourse\.cn/i.test(document.referrer || '')
+        );
+      } catch {
+        return false;
+      }
+    })();
+
+    // 非 Weiban 的普通公开课件不自动运行
+    if (isTop && !isWeibanCourse) return;
+
+    const bubble = createCourseBubble();
+    let STARTED = false;
+    let ACTIVE = false;
+    let FINISHED = false;
+    let startedAt = 0;
+    let captchaShown = false;
+    let lastStatusToParent = 0;
+
+    const isCourseOrigin = (origin) => {
+      try {
+        const host = new URL(origin).hostname.toLowerCase();
+        return /(^|\.)mycourse\.cn$/.test(host) && host !== 'weiban.mycourse.cn';
+      } catch {
+        return false;
+      }
+    };
+
+    function messageTargets() {
+      const targets = [];
+      try {
+        if (window.top !== window) targets.push(window.top);
+      } catch {}
+      try {
+        if (window.opener && !window.opener.closed) targets.push(window.opener);
+      } catch {}
+      return targets;
+    }
+
+    function postToParents(message) {
+      for (const target of messageTargets()) {
+        try {
+          target.postMessage(message, weibanOrigin);
+        } catch {}
+      }
+    }
+
+    function isEmbeddedInWeiban() {
+      return window.top !== window || messageTargets().length > 0;
+    }
+
+    function notifyStatus(text, force = false) {
+      if (!isEmbeddedInWeiban()) return;
+      if (!force && Date.now() - lastStatusToParent < 5000) return;
+      lastStatusToParent = Date.now();
+      postToParents({ type: 'WEIBAN_UI_STATUS', text });
+    }
+
+    function showBubble(text, tone = '') {
+      bubble.set(text, tone);
+      notifyStatus(text);
+    }
+
+    function isRunActive() {
+      return STARTED && ACTIVE && !FINISHED;
+    }
+
+    function stopCourseware() {
+      ACTIVE = false;
+      showBubble('已暂停。点击外层“开始刷课”继续。', 'warn');
+    }
+
+    function resumeCourseware() {
+      if (FINISHED) return;
+      ACTIVE = true;
+      startCourseware();
+    }
+
+    // 等待父页面确认运行；不自动运行未授权的普通课件
+    window.addEventListener('message', (event) => {
+      if (!event.data || typeof event.data !== 'object') return;
+      const fromParent = event.origin === weibanOrigin || isCourseOrigin(event.origin);
+      if (!fromParent) return;
+
+      if (event.data.type === 'WEIBAN_UI_RUN') {
+        resumeCourseware();
+      } else if (event.data.type === 'WEIBAN_UI_STOP') {
+        stopCourseware();
+      }
+    });
+
+    async function waitForRunSignal() {
+      let tries = 0;
+      while (!STARTED) {
+        // 顶层独立打开（从 Weiban 整页跳转过来）直接开始
+        if (isTop && !isEmbeddedInWeiban()) {
+          resumeCourseware();
+          return;
+        }
+        postToParents({ type: 'WEIBAN_UI_READY' });
+        await sleep(1200);
+        tries++;
+        if (tries === 150) {
+          bubble.set('等待外层“开始刷课”…', 'warn');
+        }
+      }
+    }
+
+    function startCourseware() {
+      if (STARTED) return;
+      STARTED = true;
+      ACTIVE = true;
+      startedAt = Date.now();
+      runCoursewareLoop().catch((err) => {
+        if (err && err.name === 'AbnormalError') return;
+        console.error('[微伴UI] 课件脚本异常：', err);
+        showBubble('课件脚本异常：' + (err && err.message ? err.message : String(err)), 'err');
+      });
+    }
+
+    // 页面自身的完成提示
+    function completionPopupVisible() {
+      return Boolean(firstVisible('.pop-jsv-prev') || firstVisible('.pop-jsv .pop-jsv-prev'));
+    }
+
+    async function handleCompletionPopup() {
+      if (!completionPopupVisible()) return false;
+      if (FINISHED) return true;
+
+      const title = cleanText(
+        (firstVisible('.pop-jsv-title') || {}).textContent ||
+          (document.body ? document.body.innerText.includes('恭喜你完成本微课学习') ? '恭喜你完成本微课学习！' : '' : '')
+      );
+
+      FINISHED = true;
+      ACTIVE = false;
+      showBubble(`已检测到完成：${title || '本微课学习完成'}`, 'ok');
+      notifyStatus(`已检测到完成：${title || '本微课学习完成'}`, true);
+
+      if (isEmbeddedInWeiban()) {
+        postToParents({ type: 'WEIBAN_UI_COURSE_DONE' });
+        // 弹窗先不点，等父页面/主窗口返回列表
+        setTimeout(() => postToParents({ type: 'WEIBAN_UI_COURSE_DONE' }), 1500);
+        return true;
+      }
+
+      // 独立整页模式：点击页面自己的“返回列表”，然后兜底后退
+      const back = firstVisible('.pop-jsv-prev');
+      if (back) await humanClick(back, '课件返回列表');
+      await sleep(randInt(2000, 3600));
+
+      if (/weiban\.mycourse\.cn/i.test(location.hostname)) return true;
+
+      if (document.referrer && /weiban\.mycourse\.cn/i.test(document.referrer)) {
+        window.history.back();
+        await sleep(2200);
+      }
+
+      if (!/weiban\.mycourse\.cn/i.test(location.hostname)) {
+        try {
+          const q = new URLSearchParams(location.search);
+          const userProjectId = q.get('userProjectId');
+          const projectType = q.get('projectType') || 'special';
+          if (userProjectId) {
+            location.href = `https://weiban.mycourse.cn/#/course?projectId=${encodeURIComponent(
+              userProjectId
+            )}&projectType=${encodeURIComponent(projectType)}`;
+          } else {
+            window.history.back();
+          }
+        } catch {
+          window.history.back();
+        }
+      }
+      return true;
+    }
+
+    // ── 安全验证 / 异常检测 ──────────────────────────────────
+    async function guardCourseware() {
+      if (isTop && (bodyHasAbnormalText(document) || /access-denial/i.test(location.href))) {
+        showBubble('检测到学习异常/701，脚本已停止。', 'err');
+        postToParents({ type: 'WEIBAN_UI_ABNORMAL' });
+        FINISHED = true;
+        ACTIVE = false;
+        throw Object.assign(new Error('平台学习行为异常'), { name: 'AbnormalError' });
+      }
+
+      for (const { doc } of getAccessibleDocs()) {
+        if (bodyHasAbnormalText(doc)) {
+          showBubble('检测到学习异常/701，脚本已停止。', 'err');
+          postToParents({ type: 'WEIBAN_UI_ABNORMAL' });
+          FINISHED = true;
+          ACTIVE = false;
+          throw Object.assign(new Error('平台学习行为异常'), { name: 'AbnormalError' });
+        }
+      }
+
+      let captcha = false;
+      for (const { doc } of getAccessibleDocs()) {
+        if (isCaptchaVisibleInDoc(doc)) {
+          captcha = true;
+          break;
+        }
+      }
+
+      if (captcha) {
+        if (!captchaShown) {
+          captchaShown = true;
+          showBubble('检测到安全验证：请在课件页手动拖动拼图，脚本暂停中。', 'warn');
+          postToParents({ type: 'WEIBAN_UI_CAPTCHA_START' });
+          notifyStatus('课件页出现安全验证：请手动完成拼图，脚本暂停中。', true);
+        }
+        await sleep(1500);
+        return false;
+      }
+
+      if (captchaShown) {
+        captchaShown = false;
+        showBubble('验证已通过，继续学习。', 'ok');
+        postToParents({ type: 'WEIBAN_UI_CAPTCHA_END' });
+        await sleep(1500);
+      }
+      return true;
+    }
+
+    // ── 视频 ────────────────────────────────────────────────
+    function findVisibleVideo() {
+      for (const { win, doc } of getAccessibleDocs()) {
+        let videos = [];
+        try {
+          videos = [...doc.querySelectorAll('video')];
+        } catch {}
+        const hit = videos.find((v) => {
+          if (!isVisible(v)) return false;
+          const rect = v.getBoundingClientRect();
+          return rect.width >= 140 && rect.height >= 80;
+        });
+        if (hit) return { video: hit, win, doc };
+      }
+      return null;
+    }
+
+    function readVideo(video) {
+      try {
+        return {
+          paused: Boolean(video.paused),
+          ended: Boolean(video.ended),
+          duration: Number.isFinite(video.duration) ? video.duration : 0,
+          currentTime: video.currentTime || 0,
+          readyState: video.readyState,
+          muted: video.muted,
+        };
+      } catch {
+        return null;
+      }
+    }
+
+    async function watchVideo(videoInfo) {
+      const video = videoInfo.video;
+      let info = readVideo(video);
+      if (!info) throw new Error('无法读取视频状态');
+
+      showBubble(`发现视频：${info.duration ? '约 ' + Math.round(info.duration) + ' 秒' : '时长未知'}，正常速度播放`);
+      console.log('[微伴UI] 视频开始', info);
+
+      try {
+        video.scrollIntoView({ block: 'center', inline: 'center', behavior: 'smooth' });
+      } catch {}
+      await sleep(randInt(1000, 2200));
+
+      // 等元数据
+      const loadDeadline = Date.now() + 25000;
+      while (info && info.readyState === 0 && Date.now() < loadDeadline) {
+        await sleep(1000);
+        info = readVideo(video);
+      }
+
+      if (!info.ended) {
+        // 先做真实页面点击（由页面 DOM 事件模拟）
+        try {
+          await humanClick(video, '视频画面');
+        } catch {}
+        await sleep(1800);
+        info = readVideo(video);
+
+        if (info && info.paused && !info.ended) {
+          // 浏览器自动播放策略可能拦截脚本点击；这里只调用本地 play()，不改倍速、不静音、不跳进度
+          try {
+            const p = video.play();
+            if (p && p.catch) await p.catch(() => {});
+          } catch {}
+          await sleep(1800);
+          info = readVideo(video);
+        }
+
+        if (info && info.paused && !info.ended) {
+          showBubble('浏览器拦截了自动播放：请手动点击视频画面，播放开始后脚本自动继续。', 'warn');
+          notifyStatus('请手动点击视频画面播放，脚本会继续等待。', true);
+          const manualDeadline = Date.now() + CONFIG.manualVideoWaitMs;
+          while (Date.now() < manualDeadline) {
+            await sleep(1500);
+            if (!isRunActive()) {
+              await sleep(500);
+              continue;
+            }
+            const ok = await guardCourseware();
+            if (!ok) continue;
+            info = readVideo(video);
+            if (!info || !info.paused || info.ended) break;
+            if (FINISHED) break;
+          }
+          if (info && info.paused && !info.ended) {
+            throw new Error('等待手动点击视频播放超时');
+          }
+        }
+      }
+
+      info = readVideo(video);
+      if (!info) throw new Error('视频元素已消失');
+      if (info.paused && !info.ended) throw new Error('视频没有开始播放');
+
+      showBubble('视频播放中：正常速度等待播放结束…');
+      const maxWait = Math.max(
+        CONFIG.maxCourseMinutes * 60 * 1000,
+        (info.duration || 600) * 1000 + 5 * 60 * 1000
+      );
+      const begin = Date.now();
+      let lastReport = 0;
+      let lastKick = 0;
+      let lastJitter = Date.now();
+
+      while (Date.now() - begin < maxWait) {
+        if (!ACTIVE) {
+          await sleep(500);
+          continue;
+        }
+        const ok = await guardCourseware();
+        if (!ok) continue;
+
+        info = readVideo(video);
+        if (!info) throw new Error('视频元素已消失');
+
+        if (info.ended || (info.duration > 0 && info.currentTime >= info.duration - 0.35)) {
+          showBubble(`视频已播放结束（${Math.round(info.currentTime)} / ${Math.round(info.duration)} 秒）`, 'ok');
+          await sleep(randInt(2500, 5500));
+          return;
+        }
+
+        // 中途暂停时只尝试继续播放，不改倍速/时间
+        if (info.paused && info.currentTime > 0.5 && Date.now() - lastKick > 15000) {
+          try {
+            const p = video.play();
+            if (p && p.catch) p.catch(() => {});
+          } catch {}
+          lastKick = Date.now();
+        }
+
+        if (Date.now() - lastReport > 60000) {
+          const pct = info.duration ? Math.round((info.currentTime / info.duration) * 100) : 0;
+          showBubble(
+            `视频播放中：${Math.round(info.currentTime)} 秒${info.duration ? ` / ${Math.round(info.duration)} 秒（${pct}%）` : ''}`
+          );
+          lastReport = Date.now();
+        }
+
+        if (Date.now() - lastJitter > randInt(25000, 45000)) {
+          moveMouseSynthetically(videoInfo.doc);
+          lastJitter = Date.now();
+        }
+
+        await sleep(2000);
+      }
+
+      throw new Error('等待视频播放结束超时');
+    }
+
+    // ── 长文滚动 ─────────────────────────────────────────────
+    function scrollInfo() {
+      const se = document.scrollingElement || document.documentElement;
+      const max = Math.max(
+        se.scrollHeight,
+        document.body ? document.body.scrollHeight : 0
+      ) - window.innerHeight;
+      return {
+        y: window.scrollY || se.scrollTop || 0,
+        max: Math.max(0, max),
+        height: Math.max(se.scrollHeight, document.body ? document.body.scrollHeight : 0),
+        textLen: document.body ? (document.body.innerText || '').length : 0,
+      };
+    }
+
+    function articleScrollable() {
+      const info = scrollInfo();
+      return info.max > 300 && info.textLen > 300;
+    }
+
+    async function scrollArticleSlowly() {
+      let info = scrollInfo();
+      showBubble(`开始模拟阅读并滚动长文（约 ${Math.round(info.height)} px）`);
+      console.log('[微伴UI] 滚动长文', info);
+      let stagnant = 0;
+      let lastY = info.y;
+
+      for (let i = 0; i < 180; i++) {
+        if (!ACTIVE) {
+          await sleep(500);
+          continue;
+        }
+        const ok = await guardCourseware();
+        if (!ok) continue;
+        if (completionPopupVisible()) return;
+
+        if (info.y >= info.max - 12) break;
+
+        const remain = info.max - info.y;
+        const delta = Math.min(remain, randInt(220, 560));
+        window.scrollBy({ top: delta, behavior: 'smooth' });
+
+        // 模拟阅读：每段停 1.6~4.5 秒
+        const wait = info.textLen > 5000 ? randInt(2200, 4800) : randInt(1600, 3200);
+        const slices = Math.ceil(wait / 800);
+        for (let s = 0; s < slices; s++) {
+          await sleep(wait / slices);
+          if (completionPopupVisible()) return;
+        }
+
+        info = scrollInfo();
+        if (Math.abs(info.y - lastY) < 2) stagnant++;
+        else stagnant = 0;
+        lastY = info.y;
+        if (stagnant >= 4) break;
+      }
+
+      info = scrollInfo();
+      showBubble(`长文滚动结束（${Math.round(info.y)} / ${Math.round(info.max)} px），等待页面结算…`);
+      await sleep(randInt(3000, 6000));
+    }
+
+    // ── 交互式课件 ───────────────────────────────────────────
+    const HOTSPOT_CLASSES = [
+      'p0502', 'p0503', 'p0504', 'p0505', 'p0506',
+      'p0103', 'p0104', 'p0105', 'p0106', 'p0107', 'p0108',
+      'p13_1', 'p13_2', 'p13_3', 'p13_4', 'p13_5', 'p13_6',
+      'mbg13',
+    ];
+
+    const FORWARD_CLASS_HINTS = [
+      'btn-start', 'page-start-btn', 'pri-start-btn', 'pub-test-btn',
+      'btn-ce', 'btn-at', 'btn-ti', 'question-continue', 'p14btn', 'p15btn', 'p16btn',
+      'btn-next', 'page-next-btn', 'answer-btn-next', '_next', 'next10',
+      'test-btn', 'success-button', 'btn-next-end', 'page-end-button', 'btn-next1',
+    ];
+
+    function pageSignature() {
+      const active =
+        document.querySelector('.page-item.page-active') ||
+        document.querySelector('.page-active') ||
+        document.querySelector('.page-end');
+      if (active) {
+        const cls = String(active.className || '');
+        const txt = cleanText(active.innerText || '').slice(0, 60);
+        const rec = document.querySelector('.page-reciprocal');
+        const num = rec ? cleanText(rec.innerText) : '';
+        return `${cls}|${num}|${txt}`;
+      }
+      const start = document.querySelector('.btn-start, .page-start-btn, .pri-start-btn');
+      if (start) return `start|${cleanText(start.innerText)}|${location.hash}`;
+      return `misc|${cleanText(document.body ? document.body.innerText : '').slice(0, 80)}|${location.hash}`;
+    }
+
+    function isInteractivePage() {
+      return [
+        '.page-item', '.page-active', '.btn-start', '.page-start-btn',
+        '.page-radio', '.aq-item-label', '.ques-list-item', '.page-end',
+      ].some((selector) => firstVisible(selector));
+    }
+
+    function currentActiveClass() {
+      const active = document.querySelector('.page-item.page-active') || document.querySelector('.page-active');
+      return active ? String(active.className || '') : '';
+    }
+
+    function currentPageKey() {
+      return currentActiveClass() || (firstVisible('.page-start-btn') ? 'start-page' : 'misc');
+    }
+
+    function isEndPage() {
+      if (firstVisible('.page-end.page-active')) return true;
+      return visibleAll('.page-end, .page-success').length > 0;
+    }
+
+    function findFinishButton() {
+      const selectors = [
+        '.page-active .btn-next-end',
+        '.page-active .page-end-button',
+        '.page-active .success-button',
+        '.btn-next-end',
+        '.page-end-button',
+        '.success-button',
+        '.page-end [class*="btn"]',
+        '.page-success [class*="btn"]',
+      ];
+      for (const selector of selectors) {
+        const el = firstVisible(selector);
+        if (el && !isDisabled(el)) return el;
+      }
+      return null;
+    }
+
+    async function clickFinishButtonIfAny() {
+      const btn = findFinishButton();
+      if (!btn) return false;
+      await humanClick(btn, '完成按钮');
+      await sleep(randInt(1200, 2600));
+      return true;
+    }
+
+    function parseAnswerTable(source) {
+      const table = {};
+      const marker = 'slFn(';
+      let from = 0;
+      for (;;) {
+        const at = source.indexOf(marker, from);
+        if (at < 0) break;
+        from = at + marker.length;
+
+        let depth = 0;
+        let i = at + marker.length - 1;
+        let end = -1;
+        for (; i < source.length; i++) {
+          const ch = source[i];
+          if (ch === '(') depth++;
+          else if (ch === ')') {
+            depth--;
+            if (depth === 0) {
+              end = i;
+              break;
+            }
+          }
+        }
+        if (end < 0) break;
+
+        const argStr = source.slice(at + marker.length, end);
+        const args = [];
+        let buf = '';
+        let quote = null;
+        let bracket = 0;
+        for (const ch of argStr) {
+          if (quote) {
+            buf += ch;
+            if (ch === quote) quote = null;
+            continue;
+          }
+          if (ch === '"' || ch === "'") {
+            quote = ch;
+            buf += ch;
+            continue;
+          }
+          if (ch === '[' || ch === '(' || ch === '{') {
+            bracket++;
+            buf += ch;
+            continue;
+          }
+          if (ch === ']' || ch === ')' || ch === '}') {
+            bracket--;
+            buf += ch;
+            continue;
+          }
+          if (ch === ',' && bracket === 0) {
+            args.push(buf.trim());
+            buf = '';
+            continue;
+          }
+          buf += ch;
+        }
+        if (buf.trim()) args.push(buf.trim());
+        if (args.length < 5) continue;
+
+        const nameMatch = /name\s*=\s*['"]([^'"]+)['"]/.exec(args[1]);
+        if (!nameMatch) continue;
+        const answers = [...args[4].matchAll(/['"]([^'"]+)['"]/g)].map((x) => x[1]);
+        if (!answers.length) continue;
+        table[nameMatch[1].trim()] = {
+          answers,
+          atPage: args[2].replace(/['"]/g, '').trim(),
+          afPage: args[3].replace(/['"]/g, '').trim(),
+        };
+      }
+      return table;
+    }
+
+    function parseQuestAnswers(source) {
+      const map = {};
+      const re = /\$\("\.btn-ti-(\d+)"\)\.click\(function\(\)\s*\{[\s\S]*?if\s*\(\s*\w+\s*==\s*(\d+)\s*\)/g;
+      let m;
+      while ((m = re.exec(source))) map[m[1]] = Number(m[2]);
+      return map;
+    }
+
+    function buildAnswerTables() {
+      const choice = {};
+      const quest = {};
+      const scripts = [...document.querySelectorAll('script:not([src])')]
+        .map((s) => s.textContent || '')
+        .filter(Boolean);
+      for (const src of scripts) {
+        Object.assign(choice, parseAnswerTable(src));
+        Object.assign(quest, parseQuestAnswers(src));
+      }
+      return { choice, quest };
+    }
+
+    async function handleFeedbackPage(state) {
+      if (!/page-(at|af)\d/.test(currentActiveClass())) return false;
+      if (state.feedbackTried) return false;
+      state.feedbackTried = true;
+      showBubble('答题反馈页：点击继续…');
+      await sleep(randInt(1500, 3200));
+      for (const selector of [
+        '.page-active .btn-at', '.page-active .btn-ce', '.page-active .question-continue',
+        '.page-active .btn-next', '.btn-at', '.btn-ce',
+      ]) {
+        const el = firstVisible(selector);
+        if (el && !isDisabled(el)) {
+          await humanClick(el, '答题反馈继续');
+          return true;
+        }
+      }
+      return false;
+    }
+
+    async function handleAqQuiz(state) {
+      if (state.quizTried) return false;
+      const labels = visibleAll('.aq-item-label');
+      const items = [];
+      labels.forEach((label, idx) => {
+        const input = label.querySelector('input[type="checkbox"], input[type="radio"]');
+        if (!input) return;
+        items.push({
+          idx,
+          name: input.name || '',
+          value: String(input.value || ''),
+          type: input.type || '',
+          checked: Boolean(input.checked),
+        });
+      });
+      if (!items.length) return false;
+
+      state.quizTried = true;
+      const groupName = (items.find((x) => x.name) || {}).name || '';
+      const answer = groupName && state.answers.choice[groupName] ? state.answers.choice[groupName].answers : [];
+      let targets = answer.length
+        ? items.filter((it) => answer.some((a) => String(a).toUpperCase() === it.value.toUpperCase()))
+        : [];
+      if (!targets.length) {
+        targets = [items[0]];
+        showBubble('微测验：未找到页面答案，先选择第一个选项。', 'warn');
+      } else {
+        showBubble(`微测验：按页面答案选择 ${answer.join(',')}`);
+      }
+
+      // 取消旧选项（多选）
+      for (const it of items) {
+        if (it.checked && !targets.some((t) => t.idx === it.idx)) {
+          await humanClick(labels[it.idx], '取消选项');
+          await sleep(randInt(300, 800));
+        }
+      }
+
+      for (const t of targets) {
+        if (t.checked) continue;
+        await humanClick(labels[t.idx], `选项 ${t.value}`);
+        await sleep(randInt(550, 1300));
+      }
+
+      await sleep(randInt(900, 1900));
+      const submit = firstVisible('[class*="btn-aq"]');
+      if (submit) {
+        await humanClick(submit, '提交选择题');
+        await sleep(randInt(1800, 3600));
+      }
+      return true;
+    }
+
+    async function handleQuestList(state) {
+      if (state.questTried) return false;
+      const active = document.querySelector('.page-item.page-active');
+      if (!active) return false;
+      const cls = String(active.className || '');
+      if (!/page-qs\d+/.test(cls)) return false;
+      const items = [...active.querySelectorAll('.ques-list-item')].filter(isVisible);
+      const btn = [...active.querySelectorAll('[class*="btn-ti"]')].find(isVisible);
+      if (!items.length || !btn) return false;
+
+      state.questTried = true;
+      const qsNo = (/page-qs(\d+)/.exec(cls) || [])[1] || '';
+      const btnNo = (/btn-ti-(\d+)/.exec(String(btn.className || '')) || [])[1] || String(Number(qsNo) + 1).padStart(2, '0');
+      const idx = clamp(state.answers.quest[btnNo] ?? state.answers.quest[qsNo] ?? 0, 0, items.length - 1);
+      showBubble(`列表题：选择第 ${idx + 1} 项`);
+      await humanClick(items[idx], '列表题选项');
+      await sleep(randInt(500, 1200));
+      const submit = [...active.querySelectorAll('[class*="btn-ti"]')].find(isVisible);
+      if (submit) {
+        await humanClick(submit, '提交列表题');
+        await sleep(randInt(1800, 3400));
+      }
+      return true;
+    }
+
+    async function handleCustomRadio(state) {
+      if (state.radioTried) return false;
+      const radio = firstVisible('.page-radio');
+      if (!radio) return false;
+      state.radioTried = true;
+      showBubble('自定义单选：选择第一个选项');
+      await humanClick(radio, '单选选项');
+      await sleep(randInt(500, 1200));
+
+      let submit = null;
+      const pageNo = (/(?:^|\s)page-(\d+)(?:\s|$)/.exec(currentActiveClass()) || [])[1];
+      if (pageNo) submit = firstVisible(`.page-${pageNo}-btn`);
+      if (!submit) submit = firstVisible('.page-active [class*="-btn"]:not([class*="prev"])');
+      if (submit && !isDisabled(submit)) {
+        await humanClick(submit, '提交单选');
+        await sleep(randInt(1800, 3400));
+      }
+      return true;
+    }
+
+    async function handleHotspots(state) {
+      const submit = firstVisible('.p0511');
+      if (submit && !state.hotspotSubmitTried) {
+        state.hotspotSubmitTried = true;
+        showBubble('点击互动题提交');
+        await humanClick(submit, '互动提交');
+        await sleep(randInt(1200, 2600));
+        return true;
+      }
+
+      for (const cls of HOTSPOT_CLASSES) {
+        if (state.hotspots.has(cls)) continue;
+        const el = firstVisible('.' + cls);
+        // 如果是隐藏的提交按钮，跳过
+        if (cls === 'p0511') continue;
+        if (!el) continue;
+        state.hotspots.add(cls);
+        showBubble(`点击互动元素：${cls}`);
+        await humanClick(el, cls);
+        await sleep(randInt(700, 1600));
+
+        const innerBack = firstVisible('.pagebox_active .btn-prev1, .pagebox_active .btn-prev');
+        if (innerBack) {
+          await sleep(randInt(600, 1200));
+          await humanClick(innerBack, '互动内页返回');
+          await sleep(randInt(500, 1000));
+        }
+        return true;
+      }
+      return false;
+    }
+
+    // 通用的“可点内容展开控件”点击：
+    // 有些课件（例如 A11085 粮食安全）不是用 p0502 这种固定热点，而是用
+    // .p26bg / .box1imgfile / .dtfil 等带 cursor:pointer 的 span 展开内容。
+    // 这里优先处理已经打开的 .boxbg 里的内容，再处理当前页的 pointer 叶节点。
+    async function handleContentExpanders(state) {
+      const active = document.querySelector('.page-item.page-active') || document.querySelector('.page-active');
+      if (!active) return false;
+
+      if (!state.contentClicked) state.contentClicked = new WeakSet();
+
+      const badClass = /btn|prev|next|back|close|start|end|finish|submit|confirm|cancel|play|pause|audio|sound|music|icon/i;
+      const badText = /上一|下一|返回|关闭|开始|完成|提交|确定|取消|继续/;
+
+      const tryClickLeaf = async (el, mode) => {
+        if (!el || !isVisible(el)) return false;
+        if (state.contentClicked.has(el)) return false;
+        if (el.children && el.children.length > 0) return false; // 只点叶子节点，避免点整个页容器
+        const cls = String(el.className || '');
+        if (badClass.test(cls)) return false;
+        const text = cleanText(el.innerText);
+        if (badText.test(text)) return false;
+        if (el.closest('.btn-next-prev, .page-end, .aq-item-label, .ques-list-item, .page-radio')) return false;
+
+        const known = /p26bg|grid\d|box\d|imgfile|dtfil|hotspot|expand|click|open|flip/i.test(cls);
+        let cursor = '';
+        try {
+          cursor = getComputedStyle(el).cursor;
+        } catch {}
+        if (!known && cursor !== 'pointer' && el.getAttribute('role') !== 'button' && !el.onclick) {
+          return false;
+        }
+        if (!known && !/^(SPAN|IMG|A|I|BUTTON|DIV)$/.test(el.tagName)) return false;
+
+        state.contentClicked.add(el);
+        showBubble(`点击可展开内容：${cls || el.tagName}`);
+        await humanClick(el, '可展开内容 ' + (cls || el.tagName));
+        await sleep(randInt(700, 1600));
+        return true;
+      };
+
+      // 1) 已展开的盒子/弹层优先
+      for (const box of visibleAll('.boxbg')) {
+        const leaves = [...box.querySelectorAll('*')].filter(isVisible).reverse(); // 先点更内层/靠后的叶子
+        for (const el of leaves) {
+          if (await tryClickLeaf(el, 'box')) return true;
+        }
+      }
+
+      // 2) 当前页的 pointer 叶节点 / 已知内容类
+      const leaves = [...active.querySelectorAll('*')].filter(isVisible);
+      for (const el of leaves) {
+        if (await tryClickLeaf(el, 'page')) return true;
+      }
+      return false;
+    }
+
+    function findForwardCandidate(state) {
+      const active = '.page-active';
+      const selectors = [];
+      for (const hint of FORWARD_CLASS_HINTS) selectors.push(`${active} [class*="${hint}"]`);
+      selectors.push(
+        '.btn-next-prev .btn-next',
+        '.page-active .btn-next1',
+        '.page-start-btn',
+        '.page-start .page-start-btn',
+        '.page-end .page-end-button'
+      );
+      selectors.push(`${active} [class*="-btn"]`);
+
+      const badClass = /prev|back|close|cancel|exit|return|home|sound|music|pause|play|full|share|like|collect|fresh|refresh/i;
+      const badText = /上一|返回|关闭|退出|重学|重做|取消|暂停|静音|分享|点赞|收藏/i;
+      const seen = new Set();
+
+      for (const selector of selectors) {
+        let els = [];
+        try {
+          els = [...document.querySelectorAll(selector)];
+        } catch {
+          continue;
+        }
+        for (const el of els) {
+          if (seen.has(el)) continue;
+          seen.add(el);
+          if (!isVisible(el) || isDisabled(el)) continue;
+          const cls = String(el.className || '');
+          const text = cleanText(el.innerText);
+          const key = `${cls}|${text}`;
+          if (state.tried.has(key)) continue;
+          if (badClass.test(cls) || badText.test(text)) continue;
+          if (/btn-aq|btn-ti/.test(cls)) continue;
+          return { el, key, label: cls || text || '按钮' };
+        }
+      }
+      return null;
+    }
+
+    function findButtonByFunctionText() {
+      const re = /^(开始学习|开始|继续学习|继续|下一页|下一步|完成学习|完成|确定|知道了)$/;
+      const els = [...document.querySelectorAll('a, button, [role="button"], .van-button, div, span')];
+      for (const el of els) {
+        if (!isVisible(el) || isDisabled(el)) continue;
+        const text = cleanText(el.innerText);
+        if (!re.test(text)) continue;
+        if (/关闭|取消|返回/.test(text)) continue;
+        return el;
+      }
+      return null;
+    }
+
+    // 等待当前页的动画/过渡停止（含 WAAPI 动画与 DOM 变动），最多等 timeoutMs
+    async function waitForPageAnimationsToStop(pageKey, timeoutMs = CONFIG.animationSettleTimeoutMs) {
+      const started = Date.now();
+      let lastChange = Date.now();
+      let observer = null;
+      const active = document.querySelector('.page-item.page-active') || document.querySelector('.page-active');
+
+      if (active && window.MutationObserver) {
+        observer = new MutationObserver(() => {
+          lastChange = Date.now();
+        });
+        try {
+          observer.observe(active, {
+            subtree: true,
+            childList: true,
+            attributes: true,
+            characterData: true,
+            attributeFilter: ['class', 'style'],
+          });
+        } catch {}
+      }
+
+      try {
+        while (Date.now() - started < timeoutMs) {
+          if (currentPageKey() !== pageKey) return 'changed';
+
+          let running = 0;
+          try {
+            const anims = document.getAnimations ? document.getAnimations() : [];
+            running = anims.filter((anim) => {
+              if (!anim || anim.playState !== 'running') return false;
+              let target = null;
+              try {
+                target = anim.effect && anim.effect.target;
+              } catch {}
+              if (!target) return false;
+              if (!active) return true;
+              return target === active || active.contains(target);
+            }).length;
+          } catch {}
+
+          if (running === 0 && Date.now() - lastChange >= CONFIG.animationQuietMs) return 'quiet';
+          await sleep(250);
+        }
+        return 'timeout';
+      } finally {
+        if (observer) observer.disconnect();
+      }
+    }
+
+    async function stepInteractive(state) {
+      const sig = pageSignature();
+      const now = Date.now();
+      const pageKey = currentPageKey();
+      // 只在“当前页”真正变化时重置点击记录；
+      // 页面内文字变化（展开内容、选中选项、弹出盒子）不再重复点同一个控件。
+      if (pageKey !== state.pageKey || sig !== state.sig) {
+        if (pageKey !== state.pageKey) {
+          state.pageKey = pageKey;
+          state.since = now;
+          state.animDone = false;
+          state.hotspots = new Set();
+          state.tried = new Set();
+          state.quizTried = false;
+          state.questTried = false;
+          state.radioTried = false;
+          state.feedbackTried = false;
+          state.hotspotSubmitTried = false;
+          state.contentClicked = new WeakSet();
+          const activeEl = document.querySelector('.page-active, .page-item.page-active');
+          showBubble(`当前页面：${cleanText((activeEl || {}).innerText || '').slice(0, 30)}（等待动画停止）`);
+          console.log('[微伴UI] 课件页面：', pageKey, sig.slice(0, 80));
+        }
+        state.sig = sig;
+      }
+
+      // 当前页动画停止后，再等 3 秒
+      if (!state.animDone) {
+        const animResult = await waitForPageAnimationsToStop(pageKey, CONFIG.animationSettleTimeoutMs);
+        if (animResult === 'changed' || currentPageKey() !== pageKey) return true;
+        state.animDone = true;
+        state.since = Date.now();
+        showBubble(
+          animResult === 'timeout'
+            ? '动画等待超时，再等 3 秒后继续…'
+            : '页面动画已停止，等待 3 秒后继续…'
+        );
+        await sleep(CONFIG.postAnimationWaitMs);
+        return true;
+      }
+
+      // 阅读停顿中随机移动指针
+      if (now - (state.lastMove || 0) > randInt(4500, 8500)) {
+        moveMouseSynthetically(document);
+        state.lastMove = now;
+      }
+
+      if (await handleFeedbackPage(state)) return true;
+      if (await handleAqQuiz(state)) return true;
+      if (await handleQuestList(state)) return true;
+      if (await handleCustomRadio(state)) return true;
+      if (now - state.since > 2500 && (await handleHotspots(state))) return true;
+      // 点开当前页的“可点内容展开控件”（p26bg / box1imgfile / dtfil / cursor:pointer 叶节点等）
+      if (now - state.since > 2500 && (await handleContentExpanders(state))) return true;
+
+      if (isEndPage()) {
+        if (await clickFinishButtonIfAny()) return true;
+        showBubble('已到结束页，但没有可点击的完成按钮，等待页面反馈…', 'warn');
+        return false;
+      }
+
+      const beforeSig = sig;
+      const candidate = findForwardCandidate(state);
+      if (candidate) {
+        state.tried.add(candidate.key);
+        showBubble(`点击前进控件：${candidate.label}`);
+        await humanClick(candidate.el, '前进：' + candidate.label);
+        await sleep(randInt(800, 1400));
+        if (pageSignature() !== beforeSig) {
+          await sleep(randInt(CONFIG.clickPauseMinMs, CONFIG.clickPauseMaxMs));
+          return true;
+        }
+        return true;
+      }
+
+      const textBtn = findButtonByFunctionText();
+      if (textBtn) {
+        showBubble(`点击功能按钮：${cleanText(textBtn.innerText)}`);
+        await humanClick(textBtn, cleanText(textBtn.innerText));
+        await sleep(randInt(900, 2000));
+        return true;
+      }
+
+      return false;
+    }
+
+    // ── 课件主循环 ───────────────────────────────────────────
+    async function runCoursewareLoop() {
+      console.log('[微伴UI] 课件自动化启动');
+      const state = {
+        sig: '',
+        pageKey: '',
+        since: Date.now(),
+        animDone: false,
+        contentClicked: new WeakSet(),
+        hotspots: new Set(),
+        tried: new Set(),
+        quizTried: false,
+        questTried: false,
+        radioTried: false,
+        feedbackTried: false,
+        hotspotSubmitTried: false,
+        lastMove: 0,
+        answers: buildAnswerTables(),
+      };
+
+      let videoDone = false;
+      let scrollDone = false;
+      let idle = 0;
+      let lastCompletionCheck = 0;
+
+      for (;;) {
+        if (FINISHED) return;
+        if (!ACTIVE) {
+          await sleep(500);
+          continue;
+        }
+
+        const ok = await guardCourseware();
+        if (!ok) continue;
+        if (FINISHED) return;
+
+        if (Date.now() - lastCompletionCheck > 2000) {
+          if (await handleCompletionPopup()) return;
+          lastCompletionCheck = Date.now();
+        }
+
+        // 1. 视频
+        if (!videoDone) {
+          const videoInfo = findVisibleVideo();
+          if (videoInfo) {
+            await watchVideo(videoInfo);
+            videoDone = true;
+            scrollDone = false;
+            idle = 0;
+            continue;
+          }
+        }
+
+        // 2. 交互式幻灯片 / 微测验
+        if (isInteractivePage()) {
+          const progressed = await stepInteractive(state);
+          if (progressed) {
+            idle = 0;
+            continue;
+          }
+        }
+
+        // 3. 长文
+        if (!scrollDone) {
+          const hasVideo = findVisibleVideo();
+          if (articleScrollable() && (videoDone || !hasVideo)) {
+            await scrollArticleSlowly();
+            scrollDone = true;
+            idle = 0;
+            continue;
+          }
+        }
+
+        // 4. 按文字找“开始/继续/完成”
+        const textBtn = findButtonByFunctionText();
+        if (textBtn) {
+          showBubble(`点击功能按钮：${cleanText(textBtn.innerText)}`);
+          await humanClick(textBtn, cleanText(textBtn.innerText));
+          idle = 0;
+          await sleep(randInt(900, 1800));
+          continue;
+        }
+
+        await sleep(1600);
+        idle++;
+        if (idle === 12) showBubble('当前页面没有可点控件，等待页面变化…', 'warn');
+        if (idle === 40) {
+          showBubble('长时间没有可操作控件，请手动查看课件。', 'warn');
+          idle = 0;
+          await sleep(10000);
+        }
+
+        if (Date.now() - startedAt > CONFIG.maxCourseMinutes * 60 * 1000) {
+          showBubble('单门课学习超时，已停止自动操作。', 'err');
+          FINISHED = true;
+          ACTIVE = false;
+          return;
+        }
+      }
+    }
+
+    // 启动握手
+    if (isTop && !isEmbeddedInWeiban()) {
+      // 整页跳转：直接开始
+      startCourseware();
+    } else {
+      bubble.set('等待外层“开始刷课”…');
+      waitForRunSignal();
+    }
+  }
+})();
