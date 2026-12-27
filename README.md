@@ -44,7 +44,16 @@ https://brocadehuthost.github.io/weiban-ui-autoplay/
 
 ---
 
-## 最新修复（v1.2.0）
+## 最新修复（v1.2.2）
+
+- 修复多选被当成单选：
+  - `.aq-item-label` 中只要有 `input[type="checkbox"]`，就按多选处理，不再只选第一个；
+  - 没有页面答案表时，多选第一次先全选，答错后记录错误组合并依次尝试其他组合；
+  - `.page-option` 支持 `data-choice` 为 `multiple` / `multi` / `checkbox` / `多选`；
+  - `.page-radio` 所在页面带 `data-choice="multiple"` 时，点击全部选项后提交；
+  - 单选仍按原逻辑只选一个。
+
+## 历史修复（v1.2.0）
 
 - 修复 xgplayer / `#mse` 视频页进度一直显示 0 秒、无法自动播放：
   - 自动识别并点击 `.xgplayer-start`、`.xgplayer-play` 等播放按钮；

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         安全微伴 · 页面点击版自动学习
 // @namespace    local.weiban.ui.autoplay
-// @version      1.2.1
+// @version      1.2.2
 // @description  只通过页面点击/滚动自动学习安全微伴课程：不调用接口、视频默认 6 倍速自动播放、动画停止后等 3 秒、课程间等 5 秒、人工验证码暂停、异常提示立即停止。
 // @author       local
 // @match        https://weiban.mycourse.cn/*
@@ -1744,12 +1744,21 @@
       // 记住答错的选项，返回题目后换下一个选项，避免一直选同一个错误答案
       if (/page-af\d/.test(activeCls) && state.lastQuiz) {
         const group = state.lastQuiz.group;
-        if (!state.wrongAnswers) state.wrongAnswers = new Map();
-        const wrong = state.wrongAnswers.get(group) || new Set();
-        for (const value of state.lastQuiz.values || []) wrong.add(String(value).toUpperCase());
-        state.wrongAnswers.set(group, wrong);
+        if (state.lastQuiz.multiple) {
+          // 多选记录整组错误组合，不能把每个选项都当成“永远错误”
+          if (!state.attemptedCombos) state.attemptedCombos = new Map();
+          const tried = state.attemptedCombos.get(group) || new Set();
+          tried.add(comboKey(state.lastQuiz.values));
+          state.attemptedCombos.set(group, tried);
+          showBubble('答错反馈页：已记录错误组合，点击继续重试…', 'warn');
+        } else {
+          if (!state.wrongAnswers) state.wrongAnswers = new Map();
+          const wrong = state.wrongAnswers.get(group) || new Set();
+          for (const value of state.lastQuiz.values || []) wrong.add(String(value).toUpperCase());
+          state.wrongAnswers.set(group, wrong);
+          showBubble('答错反馈页：已记录错误选项，点击继续重试…', 'warn');
+        }
         state.lastQuiz = null;
-        showBubble(`答错反馈页：已记录错误选项，点击继续重试…`, 'warn');
       } else {
         showBubble('答题反馈页：点击继续…');
       }
@@ -1785,10 +1794,19 @@
         answerLetters.has(String(el.getAttribute('data-answer') || '').toLowerCase())
       );
 
-      const choiceMode = String((optionsRoot && optionsRoot.getAttribute('data-choice')) || '').toLowerCase();
+      const choiceMode = [
+        optionsRoot && optionsRoot.getAttribute('data-choice'),
+        active.getAttribute('data-choice'),
+        getChoiceMode(active),
+      ]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase();
+      const isMultipleOption = /multi|checkbox|多选/.test(choiceMode);
+
       if (!targets.length) {
         // 没有 data-all-answer 时：多选题先尝试全选，单选题先选第一个
-        targets = choiceMode === 'multiple' ? options : [options[0]];
+        targets = isMultipleOption ? options : [options[0]];
         showBubble('选择题未找到 data-all-answer，先按当前策略尝试。', 'warn');
       } else {
         const letters = targets
@@ -1828,6 +1846,41 @@
       return false;
     }
 
+    function getChoiceMode(active) {
+      try {
+        const holder = (active && active.querySelector('[data-choice]')) || active;
+        const attr = String((holder && holder.getAttribute && holder.getAttribute('data-choice')) || '').toLowerCase();
+        if (/multi|checkbox|多选/.test(attr)) return 'multiple';
+        if (/single|radio|单选/.test(attr)) return 'single';
+        const cls = String((active && active.className) || '').toLowerCase();
+        if (/multiple|multi|多选|checkbox/.test(cls)) return 'multiple';
+      } catch {}
+      return '';
+    }
+
+    function comboKey(values) {
+      return [...new Set((values || []).map((v) => String(v).toUpperCase()))].sort().join(',');
+    }
+
+    // 多选题没有答案表时的兜底：优先尝试“全选”，再依次尝试少选一个、两个……
+    function allCombinations(items) {
+      const out = [];
+      const n = items.length;
+      const walk = (start, size, chosen) => {
+        if (chosen.length === size) {
+          out.push([...chosen]);
+          return;
+        }
+        for (let i = start; i < n; i++) {
+          chosen.push(items[i]);
+          walk(i + 1, size, chosen);
+          chosen.pop();
+        }
+      };
+      for (let size = n; size >= 1; size--) walk(0, size, []);
+      return out;
+    }
+
     async function handleAqQuiz(state) {
       if (state.quizTried) return false;
       const labels = visibleAll('.aq-item-label');
@@ -1846,17 +1899,32 @@
       if (!items.length) return false;
 
       state.quizTried = true;
+      const active = document.querySelector('.page-item.page-active') || document.querySelector('.page-active');
       const groupName = (items.find((x) => x.name) || {}).name || '';
       const answer = groupName && state.answers.choice[groupName] ? state.answers.choice[groupName].answers : [];
       const wrong = state.wrongAnswers && groupName ? state.wrongAnswers.get(groupName) || new Set() : new Set();
+      const pageMode = getChoiceMode(active);
+      // 关键：checkbox 就是多选；即使没有答案表也不能只点第一个选项
+      const isMultiple = items.some((it) => it.type === 'checkbox') || /multi|checkbox|多选/.test(pageMode);
 
       let targets = answer.length
         ? items.filter((it) => answer.some((a) => String(a).toUpperCase() === it.value.toUpperCase()))
         : [];
+
       if (targets.length) {
         showBubble(`微测验：按页面答案选择 ${answer.join(',')}`);
+      } else if (isMultiple) {
+        // 多选没有现成答案：按 UI 反馈逐个组合尝试，第一次先全选
+        if (!state.attemptedCombos) state.attemptedCombos = new Map();
+        const tried = state.attemptedCombos.get(groupName) || new Set();
+        const combos = allCombinations(items);
+        const nextCombo = combos.find((combo) => !tried.has(comboKey(combo.map((x) => x.value))));
+        targets = nextCombo || items;
+        showBubble(
+          `多选题：点击 ${targets.length} 个选项（${targets.map((t) => t.value).join(',')}）`
+        );
       } else {
-        // 没有页面答案表时，按 UI 反馈试错：每次换一个还没答错过的选项
+        // 单选没有答案表：按反馈换一个还没答错过的选项
         const untouched = items.filter((it) => !wrong.has(String(it.value).toUpperCase()));
         targets = [untouched[0] || items[0]];
         if (wrong.size) {
@@ -1865,7 +1933,7 @@
           showBubble('微测验：未找到页面答案，先选择第一个选项。', 'warn');
         }
       }
-      state.lastQuiz = { group: groupName, values: targets.map((t) => t.value) };
+      state.lastQuiz = { group: groupName, values: targets.map((t) => t.value), multiple: isMultiple };
 
       // 取消旧选项（多选）
       for (const it of items) {
@@ -1917,20 +1985,35 @@
 
     async function handleCustomRadio(state) {
       if (state.radioTried) return false;
-      const radio = firstVisible('.page-radio');
-      if (!radio) return false;
+      const radios = visibleAll('.page-radio');
+      if (!radios.length) return false;
       state.radioTried = true;
-      showBubble('自定义单选：选择第一个选项');
-      await humanClick(radio, '单选选项');
-      await sleep(randInt(500, 1200));
+
+      const active = document.querySelector('.page-item.page-active') || document.querySelector('.page-active');
+      const mode = getChoiceMode(active);
+      const isMultiple =
+        /multi|checkbox|多选/.test(mode) ||
+        Boolean(active && active.querySelector('input[type="checkbox"]'));
+
+      const targets = isMultiple ? radios : [radios[0]];
+      if (isMultiple) {
+        showBubble(`自定义多选：点击全部 ${targets.length} 个选项`);
+      } else {
+        showBubble('自定义单选：选择第一个选项');
+      }
+      for (const radio of targets) {
+        await humanClick(radio, isMultiple ? '多选选项' : '单选选项');
+        await sleep(randInt(350, 800));
+      }
+      await sleep(randInt(450, 900));
 
       let submit = null;
       const pageNo = (/(?:^|\s)page-(\d+)(?:\s|$)/.exec(currentActiveClass()) || [])[1];
       if (pageNo) submit = firstVisible(`.page-${pageNo}-btn`);
       if (!submit) submit = firstVisible('.page-active [class*="-btn"]:not([class*="prev"])');
       if (submit && !isDisabled(submit)) {
-        await humanClick(submit, '提交单选');
-        await sleep(randInt(1800, 3400));
+        await humanClick(submit, isMultiple ? '提交多选' : '提交单选');
+        await sleep(randInt(1600, 3000));
       }
       return true;
     }
@@ -2248,6 +2331,7 @@
         feedbackTried: false,
         hotspotSubmitTried: false,
         wrongAnswers: new Map(),
+        attemptedCombos: new Map(),
         lastQuiz: null,
         lastMove: 0,
         answers: buildAnswerTables(),
