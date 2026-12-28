@@ -44,7 +44,19 @@ https://brocadehuthost.github.io/weiban-ui-autoplay/
 
 ---
 
-## 最新修复（v1.2.2）
+## 最新修复（v1.2.3）
+
+- 修复 `A15015` 这类题目识别不到：
+  - 先定位当前页，再在页面内查找 `.aq-item-label`，不再只依赖 label 自身是否可见；
+  - 自定义选项优先点击 label 里的可见 `span`，更容易触发课件绑定的事件；
+  - 保留 `.btn-at` / `.btn-af` 反馈页继续按钮识别，答错后换选项重试；
+- 支持老版 CreateJS / Flash 画布课件（例如“改装POS机是什么鬼？”）：
+  - 识别 `<canvas>`，读取页面暴露的 `exportRoot` / `stage`；
+  - 找到名为 `Dian` / `Continue` / `Next` 等继续对象，按它在画布上的真实坐标点击；
+  - 找不到导出对象时，兜底点击画布底部中间、中心等常见“点击继续”位置；
+  - 只在画布动画暂停时点击，避免打断播放中的动画。
+
+## 历史修复（v1.2.2）
 
 - 修复多选被当成单选：
   - `.aq-item-label` 中只要有 `input[type="checkbox"]`，就按多选处理，不再只选第一个；

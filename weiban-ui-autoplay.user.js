@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         安全微伴 · 页面点击版自动学习
 // @namespace    local.weiban.ui.autoplay
-// @version      1.2.2
+// @version      1.2.3
 // @description  只通过页面点击/滚动自动学习安全微伴课程：不调用接口、视频默认 6 倍速自动播放、动画停止后等 3 秒、课程间等 5 秒、人工验证码暂停、异常提示立即停止。
 // @author       local
 // @match        https://weiban.mycourse.cn/*
@@ -1319,6 +1319,155 @@
       return null;
     }
 
+    // ── 老版 CreateJS / Flash 画布课件 ──────────────────────────
+    // 这类课件把“点击继续”画在 <canvas> 里，DOM 中没有可点的 HTML 元素。
+    // CreateJS 页面通常暴露 window.exportRoot / window.stage，
+    // 其中的 Dian（“点”）对象就是继续按钮。这里按对象坐标点击画布。
+    function findVisibleCanvas() {
+      const canvases = [...document.querySelectorAll('canvas')].filter((c) => {
+        if (!isVisible(c)) return false;
+        const rect = c.getBoundingClientRect();
+        return rect.width >= 200 && rect.height >= 200;
+      });
+      return canvases[0] || null;
+    }
+
+    function getCreateJSRoot() {
+      try {
+        if (window.exportRoot) return window.exportRoot;
+        if (window.stage && window.stage.children && window.stage.children.length) return window.stage.children[0];
+      } catch {}
+      return null;
+    }
+
+    function findCreateJSContinueTarget(root) {
+      if (!root) return null;
+      const queue = [root];
+      let fallback = null;
+      let guard = 0;
+
+      while (queue.length && guard++ < 8000) {
+        const node = queue.shift();
+        if (!node) continue;
+        if (node.visible === false) continue;
+        if (typeof node.alpha === 'number' && node.alpha <= 0.01) continue;
+
+        const name = String(node.name || '');
+        const ctor = String((node.constructor && node.constructor.name) || '');
+        const id = name + ' ' + ctor;
+
+        if (/^dian\d*$/i.test(name) || /^(dian|continue|jixu|goon|next|btnnext|nextbtn|nextbtn\d*)$/i.test(name)) {
+          if (/^dian$/i.test(name)) return node;
+          if (!fallback) fallback = node;
+        } else if (/\b(dian|continue|jixu|goon|nextbtn)\b/i.test(id) || /继续|下一步|下一页/.test(name)) {
+          if (!fallback) fallback = node;
+        }
+
+        const children = node.children || [];
+        for (const child of children) queue.push(child);
+      }
+      return fallback;
+    }
+
+    function getCreateJSPoint(node) {
+      try {
+        const bounds = node.getBounds && node.getBounds();
+        if (bounds && isFinite(bounds.x) && isFinite(bounds.y) && isFinite(bounds.width) && isFinite(bounds.height)) {
+          const p = node.localToGlobal(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
+          if (p && isFinite(p.x) && isFinite(p.y)) return { x: p.x, y: p.y };
+        }
+      } catch {}
+      try {
+        if (isFinite(node.x) && isFinite(node.y)) return { x: node.x, y: node.y };
+      } catch {}
+      return null;
+    }
+
+    async function clickCanvasPoint(canvas, nx, ny, label) {
+      const doc = canvas.ownerDocument || document;
+      const win = (doc && doc.defaultView) || window;
+      try {
+        canvas.scrollIntoView({ block: 'center', inline: 'center', behavior: 'smooth' });
+      } catch {}
+      await sleep(randInt(350, 700));
+      const rect = canvas.getBoundingClientRect();
+      const clientX = rect.left + rect.width * nx;
+      const clientY = rect.top + rect.height * ny;
+      const base = {
+        bubbles: true,
+        cancelable: true,
+        view: win,
+        clientX,
+        clientY,
+        screenX: (win.screenX || 0) + clientX,
+        screenY: (win.screenY || 0) + clientY,
+        button: 0,
+      };
+      const target = doc.elementFromPoint(clientX, clientY) || canvas;
+
+      try {
+        if (win.PointerEvent) {
+          target.dispatchEvent(new win.PointerEvent('pointerover', { ...base, pointerId: 1, pointerType: 'mouse', isPrimary: true }));
+        }
+        target.dispatchEvent(new win.MouseEvent('mouseover', base));
+        target.dispatchEvent(new win.MouseEvent('mousemove', base));
+        await sleep(randInt(80, 160));
+        if (win.PointerEvent) {
+          target.dispatchEvent(new win.PointerEvent('pointerdown', { ...base, pointerId: 1, pointerType: 'mouse', isPrimary: true, buttons: 1 }));
+        }
+        target.dispatchEvent(new win.MouseEvent('mousedown', { ...base, buttons: 1 }));
+        await sleep(randInt(60, 130));
+        if (win.PointerEvent) {
+          target.dispatchEvent(new win.PointerEvent('pointerup', { ...base, pointerId: 1, pointerType: 'mouse', isPrimary: true, buttons: 0 }));
+        }
+        target.dispatchEvent(new win.MouseEvent('mouseup', { ...base, buttons: 0 }));
+        target.dispatchEvent(new win.MouseEvent('click', base));
+      } catch {}
+      console.log('[微伴UI] 画布点击：' + label);
+    }
+
+    let lastCanvasClickAt = 0;
+
+    async function clickCreateJSContinue() {
+      const canvas = findVisibleCanvas();
+      if (!canvas) return false;
+      if (Date.now() - lastCanvasClickAt < 2500) return false;
+
+      const root = getCreateJSRoot();
+      // CreateJS 正在播放动画时先等它停到“点击继续”帧
+      if (root && root.paused === false) return false;
+
+      if (root) {
+        const target = findCreateJSContinueTarget(root);
+        if (target) {
+          const p = getCreateJSPoint(target);
+          if (p) {
+            const nx = clamp(p.x / (canvas.width || 800), 0, 1);
+            const ny = clamp(p.y / (canvas.height || 1000), 0, 1);
+            await clickCanvasPoint(canvas, nx, ny, `CreateJS ${target.name || target.constructor?.name || '继续'}`);
+            lastCanvasClickAt = Date.now();
+            await sleep(randInt(900, 1500));
+            return true;
+          }
+        }
+      }
+
+      // 找不到导出对象时的兜底：点击画布底部中间/中心等常见“继续”位置
+      const fallbackPoints = [
+        [0.5, 0.9],
+        [0.5, 0.5],
+        [0.5, 0.82],
+        [0.82, 0.9],
+      ];
+      const idx = clickCreateJSContinue.fallbackIndex || 0;
+      clickCreateJSContinue.fallbackIndex = (idx + 1) % fallbackPoints.length;
+      const [nx, ny] = fallbackPoints[idx];
+      await clickCanvasPoint(canvas, nx, ny, `画布兜底 ${idx + 1}`);
+      lastCanvasClickAt = Date.now();
+      await sleep(randInt(900, 1500));
+      return true;
+    }
+
     async function watchVideo(videoInfo) {
       const video = videoInfo.video;
       const videoDoc = videoInfo.doc;
@@ -1881,9 +2030,22 @@
       return out;
     }
 
+    function aqLabelTarget(label) {
+      if (!label) return null;
+      // 这类型课件的可见圆点/文字通常画在 label 里的 span 上，
+      // 直接点 span 更容易触发绑定在自定义选项上的事件。
+      const child = [...label.querySelectorAll('span, i')].find(isVisible);
+      return child || label;
+    }
+
     async function handleAqQuiz(state) {
       if (state.quizTried) return false;
-      const labels = visibleAll('.aq-item-label');
+      const active = document.querySelector('.page-item.page-active') || document.querySelector('.page-active');
+      const scope = active || document;
+      const scopedLabels = [...scope.querySelectorAll('.aq-item-label')].filter(
+        (label) => isVisible(label) || [...label.querySelectorAll('span, i')].some(isVisible)
+      );
+      const labels = scopedLabels.length ? scopedLabels : visibleAll('.aq-item-label');
       const items = [];
       labels.forEach((label, idx) => {
         const input = label.querySelector('input[type="checkbox"], input[type="radio"]');
@@ -1899,7 +2061,6 @@
       if (!items.length) return false;
 
       state.quizTried = true;
-      const active = document.querySelector('.page-item.page-active') || document.querySelector('.page-active');
       const groupName = (items.find((x) => x.name) || {}).name || '';
       const answer = groupName && state.answers.choice[groupName] ? state.answers.choice[groupName].answers : [];
       const wrong = state.wrongAnswers && groupName ? state.wrongAnswers.get(groupName) || new Set() : new Set();
@@ -1938,14 +2099,14 @@
       // 取消旧选项（多选）
       for (const it of items) {
         if (it.checked && !targets.some((t) => t.idx === it.idx)) {
-          await humanClick(labels[it.idx], '取消选项');
+          await humanClick(aqLabelTarget(labels[it.idx]), '取消选项');
           await sleep(randInt(300, 800));
         }
       }
 
       for (const t of targets) {
         if (t.checked) continue;
-        await humanClick(labels[t.idx], `选项 ${t.value}`);
+        await humanClick(aqLabelTarget(labels[t.idx]), `选项 ${t.value}`);
         await sleep(randInt(550, 1300));
       }
 
@@ -2377,6 +2538,13 @@
             idle = 0;
             continue;
           }
+        }
+
+        // 2.5 老版 CreateJS / Flash 画布课件：点击画布里的“点击继续”
+        const canvasClicked = await clickCreateJSContinue();
+        if (canvasClicked) {
+          idle = 0;
+          continue;
         }
 
         // 3. 长文
