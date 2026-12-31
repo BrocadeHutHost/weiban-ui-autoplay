@@ -44,7 +44,17 @@ https://brocadehuthost.github.io/weiban-ui-autoplay/
 
 ---
 
-## 最新修复（v1.2.3）
+## 最新修复（v1.2.4）
+
+- 修复“认为没有控件”：
+  - 个别课件不使用 `.page-active`，现在会在只有一个 `.page-item` 可见时自动把它当作当前页；
+  - 翻页按钮的 `<a>` 若自身尺寸为 0、尺寸在子图片上，也会被识别为可点击；
+  - `.page-5` / `.page-6` 这类“案例 + 内嵌滚动文章”页面：
+    - 自动点击 `.case` 打开案例；
+    - 自动滚动 `.article-scroll-container` / SimpleBar 内部滚动区域，直到到底；
+    - 支持 `.p0_next`、`.p1_next` 等 `_next` 可点热点。
+
+## 历史修复（v1.2.3）
 
 - 修复 `A15015` 这类题目识别不到：
   - 先定位当前页，再在页面内查找 `.aq-item-label`，不再只依赖 label 自身是否可见；

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         安全微伴 · 页面点击版自动学习
 // @namespace    local.weiban.ui.autoplay
-// @version      1.2.3
+// @version      1.2.4
 // @description  只通过页面点击/滚动自动学习安全微伴课程：不调用接口、视频默认 6 倍速自动播放、动画停止后等 3 秒、课程间等 5 秒、人工验证码暂停、异常提示立即停止。
 // @author       local
 // @match        https://weiban.mycourse.cn/*
@@ -1722,11 +1722,20 @@
       'test-btn', 'success-button', 'btn-next-end', 'page-end-button', 'btn-next1',
     ];
 
+    function getVisibleActivePage() {
+      const active = document.querySelector('.page-item.page-active') || document.querySelector('.page-active');
+      if (active) return active;
+      // 个别课件不用 .page-active，只保留当前 .page-item 可见；
+      // 此时如果刚好只有一个当前页可见，就把它当作当前页。
+      const visiblePages = [...document.querySelectorAll('.page-item')].filter(
+        (el) => !el.classList.contains('btn-next-prev') && isVisible(el)
+      );
+      if (visiblePages.length === 1) return visiblePages[0];
+      return null;
+    }
+
     function pageSignature() {
-      const active =
-        document.querySelector('.page-item.page-active') ||
-        document.querySelector('.page-active') ||
-        document.querySelector('.page-end');
+      const active = getVisibleActivePage() || document.querySelector('.page-end');
       if (active) {
         const cls = String(active.className || '');
         const txt = cleanText(active.innerText || '').slice(0, 60);
@@ -1747,7 +1756,7 @@
     }
 
     function currentActiveClass() {
-      const active = document.querySelector('.page-item.page-active') || document.querySelector('.page-active');
+      const active = getVisibleActivePage();
       return active ? String(active.className || '') : '';
     }
 
@@ -1928,7 +1937,7 @@
     // A11016 这类课件：.page-option + .page-commit，正确选项写在 data-all-answer="abcd"
     async function handleOptionQuiz(state) {
       if (state.optionQuizTried) return false;
-      const active = document.querySelector('.page-item.page-active') || document.querySelector('.page-active');
+      const active = getVisibleActivePage();
       if (!active) return false;
 
       const optionsRoot = active.querySelector('.page-options');
@@ -1977,7 +1986,7 @@
     }
 
     async function handleResultPage(state) {
-      const active = document.querySelector('.page-item.page-active') || document.querySelector('.page-active');
+      const active = getVisibleActivePage();
       if (!active) return false;
       const activeCls = String(active.className || '');
 
@@ -2040,7 +2049,7 @@
 
     async function handleAqQuiz(state) {
       if (state.quizTried) return false;
-      const active = document.querySelector('.page-item.page-active') || document.querySelector('.page-active');
+      const active = getVisibleActivePage();
       const scope = active || document;
       const scopedLabels = [...scope.querySelectorAll('.aq-item-label')].filter(
         (label) => isVisible(label) || [...label.querySelectorAll('span, i')].some(isVisible)
@@ -2150,7 +2159,7 @@
       if (!radios.length) return false;
       state.radioTried = true;
 
-      const active = document.querySelector('.page-item.page-active') || document.querySelector('.page-active');
+      const active = getVisibleActivePage();
       const mode = getChoiceMode(active);
       const isMultiple =
         /multi|checkbox|多选/.test(mode) ||
@@ -2215,13 +2224,62 @@
     // 有些课件（例如 A11085 粮食安全）不是用 p0502 这种固定热点，而是用
     // .p26bg / .box1imgfile / .dtfil 等带 cursor:pointer 的 span 展开内容。
     // 这里优先处理已经打开的 .boxbg 里的内容，再处理当前页的 pointer 叶节点。
+    async function scrollInnerContainer(el) {
+      const max = Math.max(0, (el.scrollHeight || 0) - (el.clientHeight || 0));
+      if (max < 20) return false;
+      showBubble(`滚动案例内容（${Math.round(max)} px）…`);
+      let y = 0;
+      let guard = 0;
+      while (y < max && guard++ < 80) {
+        y = Math.min(max, y + randInt(90, 220));
+        el.scrollTop = y;
+        try {
+          el.dispatchEvent(new Event('scroll', { bubbles: true }));
+        } catch {}
+        await sleep(randInt(350, 800));
+      }
+      try {
+        el.scrollTop = max;
+        el.dispatchEvent(new Event('scroll', { bubbles: true }));
+      } catch {}
+      await sleep(randInt(900, 1600));
+      return true;
+    }
+
     async function handleContentExpanders(state) {
-      const active = document.querySelector('.page-item.page-active') || document.querySelector('.page-active');
+      const active = getVisibleActivePage();
       if (!active) return false;
 
       if (!state.contentClicked) state.contentClicked = new WeakSet();
+      if (!state.scrolledContainers) state.scrolledContainers = new WeakSet();
 
-      const badClass = /btn|prev|next|back|close|start|end|finish|submit|confirm|cancel|play|pause|audio|sound|music|icon/i;
+      // page-5 / page-6 这类“案例 + 内嵌滚动文章”页面：
+      // 先滚动已经打开的案例/SimpleBar 内容，再点 .case 打开下一个案例。
+      const scrollerCandidates = [
+        ...visibleAll('.article-scroll-container, .simplebar-content-wrapper, [class*="marn"]', active),
+        ...[...active.querySelectorAll('.case *')].filter(isVisible),
+      ];
+      const scrollerSeen = new Set();
+      for (const scroller of scrollerCandidates) {
+        if (!scroller || scrollerSeen.has(scroller)) continue;
+        scrollerSeen.add(scroller);
+        if (state.scrolledContainers.has(scroller)) continue;
+        const max = Math.max(0, (scroller.scrollHeight || 0) - (scroller.clientHeight || 0));
+        if (max < 20) continue;
+        state.scrolledContainers.add(scroller);
+        if (await scrollInnerContainer(scroller)) return true;
+      }
+
+      for (const caseEl of visibleAll('.case', active)) {
+        if (state.contentClicked.has(caseEl)) continue;
+        state.contentClicked.add(caseEl);
+        showBubble('打开案例内容…');
+        await humanClick(caseEl, '案例内容');
+        await sleep(randInt(1000, 1800));
+        return true;
+      }
+
+      const badClass = /btn|prev|back|close|start|end|finish|submit|confirm|cancel|play|pause|audio|sound|music|icon/i;
       const badText = /上一|下一|返回|关闭|开始|完成|提交|确定|取消|继续/;
 
       const tryClickLeaf = async (el, mode) => {
@@ -2245,7 +2303,7 @@
           if (badClass.test(ancCls) || badText.test(ancText)) return false;
         }
 
-        const known = /p26bg|grid\d|box\d|imgfile|dtfil|hotspot|expand|click|open|flip/i.test(cls);
+        const known = /p26bg|grid\d|box\d|imgfile|dtfil|hotspot|expand|click|open|flip|_next\b/i.test(cls);
         // 普通图片/背景图不参与“展开内容”点击，避免误点翻页箭头、装饰图标
         if (el.tagName === 'IMG' && !known) return false;
         let cursor = '';
@@ -2280,24 +2338,64 @@
       return false;
     }
 
+    function isActionableVisible(el) {
+      if (!el) return false;
+      if (isVisible(el)) return true;
+      // 有些翻页按钮把尺寸放在子图片上，<a> 自身可能是 0×0
+      try {
+        return [...el.querySelectorAll('img, svg, i, span')].some(isVisible);
+      } catch {
+        return false;
+      }
+    }
+
     function findForwardCandidate(state) {
-      const active = '.page-active';
+      const activeEl = getVisibleActivePage();
       const selectors = [];
-      for (const hint of FORWARD_CLASS_HINTS) selectors.push(`${active} [class*="${hint}"]`);
-      selectors.push(
+      for (const hint of FORWARD_CLASS_HINTS) selectors.push(`[class*="${hint}"]`);
+      selectors.push('[class*="btn-next1"]', '[class*="-btn"]');
+
+      const globalSelectors = [
         '.btn-next-prev .btn-next',
-        '.page-active .btn-next1',
         '.page-start-btn',
         '.page-start .page-start-btn',
-        '.page-end .page-end-button'
-      );
-      selectors.push(`${active} [class*="-btn"]`);
+        '.btn-start',
+        '.page-end .page-end-button',
+      ];
 
       const badClass = /prev|back|close|cancel|exit|return|home|sound|music|pause|play|full|share|like|collect|fresh|refresh/i;
       const badText = /上一|返回|关闭|退出|重学|重做|取消|暂停|静音|分享|点赞|收藏/i;
       const seen = new Set();
 
-      for (const selector of selectors) {
+      const consider = (el) => {
+        if (!el || seen.has(el)) return null;
+        seen.add(el);
+        if (!isActionableVisible(el) || isDisabled(el)) return null;
+        const cls = String(el.className || '');
+        const text = cleanText(el.innerText);
+        const key = `${cls}|${text}`;
+        if (state.tried.has(key)) return null;
+        if (badClass.test(cls) || badText.test(text)) return null;
+        if (/btn-aq|btn-ti/.test(cls)) return null;
+        return { el, key, label: cls || text || '按钮' };
+      };
+
+      if (activeEl) {
+        for (const selector of selectors) {
+          let els = [];
+          try {
+            els = [...activeEl.querySelectorAll(selector)];
+          } catch {
+            continue;
+          }
+          for (const el of els) {
+            const hit = consider(el);
+            if (hit) return hit;
+          }
+        }
+      }
+
+      for (const selector of globalSelectors) {
         let els = [];
         try {
           els = [...document.querySelectorAll(selector)];
@@ -2305,16 +2403,8 @@
           continue;
         }
         for (const el of els) {
-          if (seen.has(el)) continue;
-          seen.add(el);
-          if (!isVisible(el) || isDisabled(el)) continue;
-          const cls = String(el.className || '');
-          const text = cleanText(el.innerText);
-          const key = `${cls}|${text}`;
-          if (state.tried.has(key)) continue;
-          if (badClass.test(cls) || badText.test(text)) continue;
-          if (/btn-aq|btn-ti/.test(cls)) continue;
-          return { el, key, label: cls || text || '按钮' };
+          const hit = consider(el);
+          if (hit) return hit;
         }
       }
       return null;
@@ -2338,7 +2428,7 @@
       const started = Date.now();
       let lastChange = Date.now();
       let observer = null;
-      const active = document.querySelector('.page-item.page-active') || document.querySelector('.page-active');
+      const active = getVisibleActivePage();
 
       if (active && window.MutationObserver) {
         observer = new MutationObserver(() => {
@@ -2404,7 +2494,8 @@
           state.feedbackTried = false;
           state.hotspotSubmitTried = false;
           state.contentClicked = new WeakSet();
-          const activeEl = document.querySelector('.page-active, .page-item.page-active');
+          state.scrolledContainers = new WeakSet();
+          const activeEl = getVisibleActivePage();
           showBubble(`当前页面：${cleanText((activeEl || {}).innerText || '').slice(0, 30)}（等待动画停止）`);
           console.log('[微伴UI] 课件页面：', pageKey, sig.slice(0, 80));
         }
@@ -2482,6 +2573,7 @@
         since: Date.now(),
         animDone: false,
         contentClicked: new WeakSet(),
+        scrolledContainers: new WeakSet(),
         hotspots: new Set(),
         tried: new Set(),
         quizTried: false,
