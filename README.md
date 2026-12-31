@@ -44,7 +44,15 @@ https://brocadehuthost.github.io/weiban-ui-autoplay/
 
 ---
 
-## 最新修复（v1.2.4）
+## 最新修复（v1.2.5）
+
+- 针对“要求向上滑动”的课件：
+  - 自动查找当前页所有可滚动容器（包括 `.article-scroll-container`、SimpleBar、`.case` 内部和整页滚动容器）；
+  - 不只改 `scrollTop`，同时模拟 pointer / mouse / touch 的向上滑动手势；
+  - 每次滑动后触发 `scroll` 和 `wheel` 事件，兼容只监听手势的课件；
+  - 当前页完全找不到按钮时，兜底对当前页模拟向上滑动。
+
+## 历史修复（v1.2.4）
 
 - 修复“认为没有控件”：
   - 个别课件不使用 `.page-active`，现在会在只有一个 `.page-item` 可见时自动把它当作当前页；

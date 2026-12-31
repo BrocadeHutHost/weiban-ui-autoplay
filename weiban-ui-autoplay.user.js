@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         安全微伴 · 页面点击版自动学习
 // @namespace    local.weiban.ui.autoplay
-// @version      1.2.4
+// @version      1.2.5
 // @description  只通过页面点击/滚动自动学习安全微伴课程：不调用接口、视频默认 6 倍速自动播放、动画停止后等 3 秒、课程间等 5 秒、人工验证码暂停、异常提示立即停止。
 // @author       local
 // @match        https://weiban.mycourse.cn/*
@@ -2224,19 +2224,110 @@
     // 有些课件（例如 A11085 粮食安全）不是用 p0502 这种固定热点，而是用
     // .p26bg / .box1imgfile / .dtfil 等带 cursor:pointer 的 span 展开内容。
     // 这里优先处理已经打开的 .boxbg 里的内容，再处理当前页的 pointer 叶节点。
+    async function swipeUpOnElement(el) {
+      if (!el) return;
+      const doc = el.ownerDocument || document;
+      const win = (doc && doc.defaultView) || window;
+      let rect;
+      try {
+        rect = el.getBoundingClientRect();
+      } catch {
+        return;
+      }
+      if (!rect || rect.width < 2 || rect.height < 2) return;
+
+      const innerH = win.innerHeight || 800;
+      const innerW = win.innerWidth || 400;
+      // 元素比视口高很多时，按视口范围模拟手势
+      const top = rect.height > innerH * 1.5 ? 0 : Math.max(0, rect.top);
+      const bottom = rect.height > innerH * 1.5 ? innerH : Math.min(innerH, rect.bottom);
+      const span = Math.max(80, bottom - top);
+      const startX = clamp(rect.left + rect.width * 0.5, 10, innerW - 10);
+      const startY = clamp(top + span * 0.8, 10, innerH - 10);
+      const endY = clamp(top + span * 0.2, 10, innerH - 10);
+      const target = doc.elementFromPoint(startX, startY) || el;
+
+      const touch = (type, y) => {
+        if (!win.TouchEvent || !win.Touch) return;
+        try {
+          const t = new win.Touch({
+            identifier: Date.now(),
+            target,
+            clientX: startX,
+            clientY: y,
+            pageX: startX + (win.scrollX || 0),
+            pageY: y + (win.scrollY || 0),
+            screenX: startX,
+            screenY: y,
+          });
+          const list = type === 'touchend' ? [] : [t];
+          target.dispatchEvent(
+            new win.TouchEvent(type, {
+              bubbles: true,
+              cancelable: true,
+              view: win,
+              touches: list,
+              targetTouches: list,
+              changedTouches: [t],
+            })
+          );
+        } catch {}
+      };
+
+      const pointer = (type, y, buttons) => {
+        const base = {
+          bubbles: true,
+          cancelable: true,
+          view: win,
+          clientX: startX,
+          clientY: y,
+          screenX: (win.screenX || 0) + startX,
+          screenY: (win.screenY || 0) + y,
+          button: 0,
+          buttons,
+        };
+        try {
+          if (win.PointerEvent) {
+            target.dispatchEvent(new win.PointerEvent(type, { ...base, pointerId: 1, pointerType: 'touch', isPrimary: true }));
+          }
+        } catch {}
+        const mouseType = type === 'pointerdown' ? 'mousedown' : type === 'pointermove' ? 'mousemove' : 'mouseup';
+        try {
+          target.dispatchEvent(new win.MouseEvent(mouseType, base));
+        } catch {}
+      };
+
+      pointer('pointerdown', startY, 1);
+      touch('touchstart', startY);
+      await sleep(randInt(50, 110));
+      const steps = 8;
+      for (let i = 1; i <= steps; i++) {
+        const y = startY + ((endY - startY) * i) / steps;
+        pointer('pointermove', y, 1);
+        touch('touchmove', y);
+        await sleep(randInt(28, 65));
+      }
+      pointer('pointerup', endY, 0);
+      touch('touchend', endY);
+      await sleep(randInt(120, 240));
+    }
+
     async function scrollInnerContainer(el) {
       const max = Math.max(0, (el.scrollHeight || 0) - (el.clientHeight || 0));
       if (max < 20) return false;
-      showBubble(`滚动案例内容（${Math.round(max)} px）…`);
+      showBubble(`向上滑动案例内容（${Math.round(max)} px）…`);
       let y = 0;
       let guard = 0;
       while (y < max && guard++ < 80) {
+        // 先模拟一次向上的触摸/鼠标滑动，兼容只监听 touch/pointer 手势的课件
+        await swipeUpOnElement(el);
         y = Math.min(max, y + randInt(90, 220));
         el.scrollTop = y;
         try {
           el.dispatchEvent(new Event('scroll', { bubbles: true }));
+          el.dispatchEvent(new WheelEvent('wheel', { bubbles: true, cancelable: true, deltaY: 120 }));
         } catch {}
-        await sleep(randInt(350, 800));
+        await sleep(randInt(350, 750));
       }
       try {
         el.scrollTop = max;
@@ -2253,19 +2344,29 @@
       if (!state.contentClicked) state.contentClicked = new WeakSet();
       if (!state.scrolledContainers) state.scrolledContainers = new WeakSet();
 
-      // page-5 / page-6 这类“案例 + 内嵌滚动文章”页面：
-      // 先滚动已经打开的案例/SimpleBar 内容，再点 .case 打开下一个案例。
-      const scrollerCandidates = [
-        ...visibleAll('.article-scroll-container, .simplebar-content-wrapper, [class*="marn"]', active),
-        ...[...active.querySelectorAll('.case *')].filter(isVisible),
-      ];
+      // 只要当前页有内容超出容器高度，就向上滑动/滚动它；
+      // 覆盖 .article-scroll-container、SimpleBar，以及整页滚动容器。
+      const scrollerCandidates = [];
       const scrollerSeen = new Set();
-      for (const scroller of scrollerCandidates) {
-        if (!scroller || scrollerSeen.has(scroller)) continue;
-        scrollerSeen.add(scroller);
+      const addScroller = (el) => {
+        if (!el || scrollerSeen.has(el)) return;
+        scrollerSeen.add(el);
+        try {
+          if (!isVisible(el)) return;
+          const max = Math.max(0, (el.scrollHeight || 0) - (el.clientHeight || 0));
+          if (max < 20) return;
+          scrollerCandidates.push({ el, max });
+        } catch {}
+      };
+      addScroller(document.scrollingElement);
+      addScroller(document.documentElement);
+      addScroller(document.body);
+      for (const el of active.querySelectorAll('*')) addScroller(el);
+      scrollerCandidates.sort((a, b) => b.max - a.max);
+
+      for (const item of scrollerCandidates.slice(0, 10)) {
+        const scroller = item.el;
         if (state.scrolledContainers.has(scroller)) continue;
-        const max = Math.max(0, (scroller.scrollHeight || 0) - (scroller.clientHeight || 0));
-        if (max < 20) continue;
         state.scrolledContainers.add(scroller);
         if (await scrollInnerContainer(scroller)) return true;
       }
@@ -2559,6 +2660,18 @@
         await humanClick(textBtn, cleanText(textBtn.innerText));
         await sleep(randInt(900, 2000));
         return true;
+      }
+
+      // 没有任何按钮时，兜底模拟一次“向上滑动”，兼容只认滑动/手势的课件
+      if (Date.now() - (state.lastSwipe || 0) > 2500) {
+        const activeEl = getVisibleActivePage();
+        if (activeEl) {
+          state.lastSwipe = Date.now();
+          showBubble('没有找到按钮，尝试向上滑动页面…');
+          await swipeUpOnElement(activeEl);
+          await sleep(randInt(900, 1600));
+          return true;
+        }
       }
 
       return false;
