@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         安全微伴 · 页面点击版自动学习
 // @namespace    local.weiban.ui.autoplay
-// @version      1.2.5
+// @version      1.2.6
 // @description  只通过页面点击/滚动自动学习安全微伴课程：不调用接口、视频默认 6 倍速自动播放、动画停止后等 3 秒、课程间等 5 秒、人工验证码暂停、异常提示立即停止。
 // @author       local
 // @match        https://weiban.mycourse.cn/*
@@ -117,36 +117,40 @@
       el.dispatchEvent(new win.MouseEvent('mousemove', base));
     } catch {}
 
-    setTimeout(() => {
-      try {
-        if (win.PointerEvent) {
-          el.dispatchEvent(new win.PointerEvent('pointerdown', { ...base, pointerId: 1, pointerType: 'mouse', isPrimary: true, buttons: 1 }));
-        }
-        el.dispatchEvent(new win.MouseEvent('mousedown', { ...base, buttons: 1 }));
-      } catch {}
-    }, randInt(70, 160));
+    // 返回 Promise：在真正的 el.click() 触发后才 resolve，调用方不会提前进入下一步
+    return new Promise((resolve) => {
+      setTimeout(() => {
+        try {
+          if (win.PointerEvent) {
+            el.dispatchEvent(new win.PointerEvent('pointerdown', { ...base, pointerId: 1, pointerType: 'mouse', isPrimary: true, buttons: 1 }));
+          }
+          el.dispatchEvent(new win.MouseEvent('mousedown', { ...base, buttons: 1 }));
+        } catch {}
+      }, randInt(70, 160));
 
-    setTimeout(() => {
-      try {
-        if (win.PointerEvent) {
-          el.dispatchEvent(new win.PointerEvent('pointerup', { ...base, pointerId: 1, pointerType: 'mouse', isPrimary: true, buttons: 0 }));
-        }
-        el.dispatchEvent(new win.MouseEvent('mouseup', { ...base, buttons: 0 }));
-      } catch {}
-    }, randInt(170, 300));
+      setTimeout(() => {
+        try {
+          if (win.PointerEvent) {
+            el.dispatchEvent(new win.PointerEvent('pointerup', { ...base, pointerId: 1, pointerType: 'mouse', isPrimary: true, buttons: 0 }));
+          }
+          el.dispatchEvent(new win.MouseEvent('mouseup', { ...base, buttons: 0 }));
+        } catch {}
+      }, randInt(170, 300));
 
-    setTimeout(() => {
-      try {
-        el.click();
-      } catch {}
-    }, randInt(320, 460));
+      setTimeout(() => {
+        try {
+          el.click();
+        } catch {}
+        resolve();
+      }, randInt(320, 460));
+    });
   }
 
   async function humanClick(el, label = '') {
     if (!el) throw new Error('要点击的元素不存在');
     el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'smooth' });
     await sleep(randInt(350, 800));
-    dispatchMouseSequence(el);
+    await dispatchMouseSequence(el);
     await sleep(randInt(350, 650));
     if (label) console.log('[微伴UI] 点击：' + label);
   }
@@ -430,6 +434,8 @@
       cooldownUntil: Number(sessionStorage.getItem(COOLDOWN_KEY) || 0) || 0,
       completed: Number(sessionStorage.getItem(COMPLETED_KEY) || 0) || 0,
       project: safeParse(sessionStorage.getItem(PROJECT_KEY) || 'null', null),
+      // 本轮结束后的去向：done = 正常完成计入累计；failed = 课件超时/异常，返回后跳过该课程
+      pendingOutcome: 'done',
       lastReturnTry: 0,
       lastPing: 0,
       lastStatusAt: 0,
@@ -505,10 +511,35 @@
       sessionStorage.setItem(ATTEMPT_KEY, JSON.stringify([...S.attempted]));
     }
 
+    // 运行期间尽量保持屏幕常亮，减少系统休眠导致页面定时器被节流
+    let screenWakeLock = null;
+    async function acquireWakeLock() {
+      try {
+        if (!S.running || screenWakeLock || !navigator.wakeLock) return;
+        if (document.visibilityState !== 'visible') return;
+        const lock = await navigator.wakeLock.request('screen');
+        if (!S.running) {
+          try { lock.release(); } catch {}
+          return;
+        }
+        screenWakeLock = lock;
+        lock.addEventListener('release', () => {
+          if (screenWakeLock === lock) screenWakeLock = null;
+        });
+      } catch {}
+    }
+    function releaseWakeLock() {
+      try {
+        if (screenWakeLock) screenWakeLock.release();
+      } catch {}
+      screenWakeLock = null;
+    }
+
     function hardStop(reason) {
       S.running = false;
       sessionStorage.setItem(RUN_KEY, '0');
       S.abnormal = true;
+      releaseWakeLock();
       syncPanel();
       setStatus(reason);
       broadcastToCourseFrames({ type: 'WEIBAN_UI_STOP' });
@@ -518,6 +549,7 @@
       if (S.running) {
         S.running = false;
         sessionStorage.setItem(RUN_KEY, '0');
+        releaseWakeLock();
         syncPanel();
         setStatus('已暂停。点击“开始刷课”继续。');
         broadcastToCourseFrames({ type: 'WEIBAN_UI_STOP' });
@@ -528,6 +560,7 @@
       S.running = true;
       sessionStorage.setItem(RUN_KEY, '1');
       syncPanel();
+      acquireWakeLock();
       S.phase = 'idle';
       S.phaseAt = Date.now();
 
@@ -538,6 +571,7 @@
           setStatus('请先打开某个项目的课程列表，再点击开始。');
           S.running = false;
           sessionStorage.setItem(RUN_KEY, '0');
+          releaseWakeLock();
           syncPanel();
           return;
         }
@@ -559,7 +593,9 @@
       S.currentCourse = '';
       S.completed = 0;
       S.phase = 'idle';
+      S.pendingOutcome = 'done';
       S.cooldownUntil = 0;
+      releaseWakeLock();
       sessionStorage.removeItem(ATTEMPT_KEY);
       sessionStorage.removeItem(COMPLETED_KEY);
       sessionStorage.removeItem(COOLDOWN_KEY);
@@ -640,14 +676,28 @@
         return;
       }
 
+      // 课件端可能比父页面更早进入等待态（或父页面刚恢复运行），只要在运行中且不在返回/休息阶段就接受
       if (data.type === 'WEIBAN_UI_COURSE_DONE') {
         if (!S.running) return;
-        if (S.phase === 'returning') return;
-        if (S.phase !== 'waitingCourse') return;
+        if (S.phase === 'returning' || S.phase === 'resting') return;
         S.doneAt = Date.now();
+        S.pendingOutcome = 'done';
         S.phase = 'returning';
         S.phaseAt = Date.now();
         setStatus(`《${S.currentCourse || '当前课程'}》学习完成，准备返回列表…`);
+        return;
+      }
+
+      // 课件端超时/连续异常：不计入完成数，返回列表后跳过该课程继续下一门
+      if (data.type === 'WEIBAN_UI_COURSE_FAILED') {
+        if (!S.running) return;
+        if (S.phase === 'returning' || S.phase === 'resting') return;
+        S.doneAt = Date.now();
+        S.pendingOutcome = 'failed';
+        S.phase = 'returning';
+        S.phaseAt = Date.now();
+        setStatus(`《${S.currentCourse || '当前课程'}》未能自动完成（${cleanText(data.reason || '课件超时')}），跳过该课程…`);
+        return;
       }
     });
 
@@ -767,8 +817,12 @@
 
     async function finishReturn() {
       const old = S.currentCourse;
-      S.completed += 1;
-      sessionStorage.setItem(COMPLETED_KEY, String(S.completed));
+      const failed = S.pendingOutcome === 'failed';
+      S.pendingOutcome = 'done';
+      if (!failed) {
+        S.completed += 1;
+        sessionStorage.setItem(COMPLETED_KEY, String(S.completed));
+      }
 
       let gap = randInt(CONFIG.courseGapMinMs, CONFIG.courseGapMaxMs);
       let longBreak = false;
@@ -784,7 +838,9 @@
       S.currentCourse = '';
       S.lastReturnTry = 0;
       setStatus(
-        `《${old || '课程'}》已完成（累计 ${S.completed} 门）。${longBreak ? '长休息' : '休息'} ${Math.round(gap / 1000)} 秒…`
+        failed
+          ? `《${old || '课程'}》未能自动完成，已跳过（累计完成 ${S.completed} 门）。休息 ${Math.round(gap / 1000)} 秒…`
+          : `《${old || '课程'}》已完成（累计 ${S.completed} 门）。${longBreak ? '长休息' : '休息'} ${Math.round(gap / 1000)} 秒…`
       );
     }
 
@@ -975,9 +1031,19 @@
 
     if (S.running) {
       setStatus('检测到上次运行状态，自动继续…');
+      acquireWakeLock();
     } else {
       setStatus('已加载。登录后点击“开始刷课”。');
     }
+
+    document.addEventListener('visibilitychange', () => {
+      if (!S.running) return;
+      if (document.visibilityState === 'visible') {
+        acquireWakeLock();
+      } else if (Date.now() - S.lastStatusAt > 3000) {
+        setStatus('页面已切到后台，浏览器可能节流；请保持课程窗口在前台。');
+      }
+    });
 
     // 自动根据当前路由初始化 phase
     if (S.running) {
@@ -1052,6 +1118,7 @@
     let startedAt = 0;
     let captchaShown = false;
     let lastStatusToParent = 0;
+    let lastDonePostAt = 0;
 
     const isCourseOrigin = (origin) => {
       try {
@@ -1097,11 +1164,20 @@
       notifyStatus(text);
     }
 
+    // 完成通知可能早于父页面进入等待态而丢失；父页面每次 ping（WEIBAN_UI_RUN）时补发一次
+    function announceDone() {
+      if (!isEmbeddedInWeiban()) return;
+      if (Date.now() - lastDonePostAt < 1200) return;
+      lastDonePostAt = Date.now();
+      postToParents({ type: 'WEIBAN_UI_COURSE_DONE' });
+    }
+
     function isRunActive() {
       return STARTED && ACTIVE && !FINISHED;
     }
 
     function stopCourseware() {
+      if (FINISHED) return;
       ACTIVE = false;
       showBubble('已暂停。点击外层“开始刷课”继续。', 'warn');
     }
@@ -1119,6 +1195,11 @@
       if (!fromParent) return;
 
       if (event.data.type === 'WEIBAN_UI_RUN') {
+        if (FINISHED) {
+          // 已完成的课件仍被父页面 ping：说明父页面还没收到完成通知，补发
+          announceDone();
+          return;
+        }
         resumeCourseware();
       } else if (event.data.type === 'WEIBAN_UI_STOP') {
         stopCourseware();
@@ -1154,9 +1235,11 @@
       });
     }
 
-    // 页面自身的完成提示
+    // 页面自身的完成提示：优先认完成按钮，个别课件弹窗结构不同时按完成文案识别
     function completionPopupVisible() {
-      return Boolean(firstVisible('.pop-jsv-prev') || firstVisible('.pop-jsv .pop-jsv-prev'));
+      if (firstVisible('.pop-jsv-prev') || firstVisible('.pop-jsv .pop-jsv-prev')) return true;
+      const pop = firstVisible('.pop-jsv');
+      return Boolean(pop && /恭喜.*完成本微课|本微课学习完成|已完成本微课/.test(pop.innerText || ''));
     }
 
     async function handleCompletionPopup() {
@@ -1174,14 +1257,15 @@
       notifyStatus(`已检测到完成：${title || '本微课学习完成'}`, true);
 
       if (isEmbeddedInWeiban()) {
-        postToParents({ type: 'WEIBAN_UI_COURSE_DONE' });
-        // 弹窗先不点，等父页面/主窗口返回列表
-        setTimeout(() => postToParents({ type: 'WEIBAN_UI_COURSE_DONE' }), 1500);
+        lastDonePostAt = 0;
+        announceDone();
+        // 弹窗先不点，等父页面/主窗口返回列表；父页面若还没进入等待态，会在 ping 时再次通知
+        setTimeout(announceDone, 1500);
         return true;
       }
 
       // 独立整页模式：点击页面自己的“返回列表”，然后兜底后退
-      const back = firstVisible('.pop-jsv-prev');
+      const back = firstVisible('.pop-jsv-prev') || firstVisible('.pop-jsv button, .pop-jsv .van-button');
       if (back) await humanClick(back, '课件返回列表');
       await sleep(randInt(2000, 3600));
 
@@ -1427,6 +1511,8 @@
     }
 
     let lastCanvasClickAt = 0;
+    // 已经挂过 ratechange 监听的 video（同一元素只挂一次）
+    const rateHookedVideos = new WeakSet();
 
     async function clickCreateJSContinue() {
       const canvas = findVisibleCanvas();
@@ -1489,13 +1575,25 @@
         info = readVideo(video);
       }
 
+      const targetRate = clamp(Number(CONFIG.videoPlaybackRate) || 1, 0.25, 16);
       const applyRate = () => {
         try {
-          if (Number(video.playbackRate) !== CONFIG.videoPlaybackRate) {
-            video.playbackRate = CONFIG.videoPlaybackRate;
+          if (Number(video.playbackRate) !== targetRate) {
+            video.playbackRate = targetRate;
           }
         } catch {}
       };
+      // xgplayer 切换清晰度/重新加载时会立刻把倍速重置回 1x，这里在 ratechange 事件里马上改回，不等下一轮轮询
+      if (!rateHookedVideos.has(video)) {
+        rateHookedVideos.add(video);
+        try {
+          video.addEventListener('ratechange', () => {
+            try {
+              if (Number(video.playbackRate) !== targetRate) video.playbackRate = targetRate;
+            } catch {}
+          });
+        } catch {}
+      }
       applyRate();
 
       if (!info.ended) {
@@ -1562,7 +1660,8 @@
             if (FINISHED) break;
           }
           if (info && info.paused && !info.ended) {
-            throw new Error('等待手动点击视频播放超时');
+            // 等待人工点击超时：继续重试只会无限等待，直接标记为不可恢复
+            throw Object.assign(new Error('等待手动点击视频播放超时'), { fatal: true });
           }
         }
       }
@@ -1642,7 +1741,7 @@
         await sleep(1500);
       }
 
-      throw new Error('等待视频播放结束超时');
+      throw Object.assign(new Error('等待视频播放结束超时'), { fatal: true });
     }
 
     // ── 长文滚动 ─────────────────────────────────────────────
@@ -1723,8 +1822,13 @@
     ];
 
     function getVisibleActivePage() {
-      const active = document.querySelector('.page-item.page-active') || document.querySelector('.page-active');
-      if (active) return active;
+      // 同一时刻可能残留多个带 page-active 的节点（旧页没清掉类名），优先取真正可见的那个
+      const primary = [...document.querySelectorAll('.page-item.page-active')];
+      const secondary = [...document.querySelectorAll('.page-active')];
+      const pool = primary.length ? primary : secondary;
+      if (pool.length) {
+        return pool.find(isVisible) || secondary.find(isVisible) || pool[0];
+      }
       // 个别课件不用 .page-active，只保留当前 .page-item 可见；
       // 此时如果刚好只有一个当前页可见，就把它当作当前页。
       const visiblePages = [...document.querySelectorAll('.page-item')].filter(
@@ -2348,6 +2452,8 @@
       // 覆盖 .article-scroll-container、SimpleBar，以及整页滚动容器。
       const scrollerCandidates = [];
       const scrollerSeen = new Set();
+      const isRootScroller = (el) =>
+        el === document.scrollingElement || el === document.documentElement || el === document.body;
       const addScroller = (el) => {
         if (!el || scrollerSeen.has(el)) return;
         scrollerSeen.add(el);
@@ -2355,6 +2461,16 @@
           if (!isVisible(el)) return;
           const max = Math.max(0, (el.scrollHeight || 0) - (el.clientHeight || 0));
           if (max < 20) return;
+          // 只滚动真正可滚动的容器；
+          // overflow:hidden 的裁切容器（幻灯片、装饰卡片）一旦被改 scrollTop，会把整页内容顶偏、错位
+          if (!isRootScroller(el)) {
+            const style = getComputedStyle(el);
+            const scrollable = /auto|scroll|overlay/.test(style.overflowY);
+            const hinted = /article-scroll|simplebar|scroll|(?:^|\s)case(?:\s|$)/i.test(String(el.className || ''));
+            if (!scrollable && !hinted) return;
+            const rect = el.getBoundingClientRect();
+            if (rect.height < 60 || rect.width < 60) return;
+          }
           scrollerCandidates.push({ el, max });
         } catch {}
       };
@@ -2513,15 +2629,25 @@
 
     function findButtonByFunctionText() {
       const re = /^(开始学习|开始|继续学习|继续|下一页|下一步|完成学习|完成|确定|知道了)$/;
-      const els = [...document.querySelectorAll('a, button, [role="button"], .van-button, div, span')];
-      for (const el of els) {
-        if (!isVisible(el) || isDisabled(el)) continue;
-        const text = cleanText(el.innerText);
-        if (!re.test(text)) continue;
-        if (/关闭|取消|返回/.test(text)) continue;
-        return el;
+      try {
+        const els = [...document.querySelectorAll('a, button, [role="button"], .van-button, div, span, p, li, label')].filter(
+          (el) => isVisible(el) && !isDisabled(el)
+        );
+        const textOf = (el) => cleanText(el.innerText || el.value || '');
+        const matches = els.filter((el) => {
+          const text = textOf(el);
+          return re.test(text) && !/关闭|取消|返回/.test(text);
+        });
+        if (!matches.length) return null;
+        // 容器 div 包着按钮时，点容器不会触发按钮上的事件：真正的按钮/链接优先，并取最内层的那个
+        const natives = matches.filter((el) => /^(A|BUTTON|INPUT)$/.test(el.tagName) || el.getAttribute('role') === 'button');
+        const innermostNative = natives.find((el) => !natives.some((other) => other !== el && el.contains(other)));
+        if (innermostNative) return innermostNative;
+        const innermost = matches.find((el) => !matches.some((other) => other !== el && el.contains(other)));
+        return innermost || matches[0];
+      } catch {
+        return null;
       }
-      return null;
     }
 
     // 等待当前页的动画/过渡停止（含 WAAPI 动画与 DOM 变动），最多等 timeoutMs
@@ -2596,6 +2722,12 @@
           state.hotspotSubmitTried = false;
           state.contentClicked = new WeakSet();
           state.scrolledContainers = new WeakSet();
+          // 部分课件切页后才注入题目脚本：每次换页补读一次内嵌答案表
+          try {
+            const fresh = buildAnswerTables();
+            Object.assign(state.answers.choice, fresh.choice);
+            Object.assign(state.answers.quest, fresh.quest);
+          } catch {}
           const activeEl = getVisibleActivePage();
           showBubble(`当前页面：${cleanText((activeEl || {}).innerText || '').slice(0, 30)}（等待动画停止）`);
           console.log('[微伴UI] 课件页面：', pageKey, sig.slice(0, 80));
@@ -2678,6 +2810,16 @@
     }
 
     // ── 课件主循环 ───────────────────────────────────────────
+    // 课件超时或连续异常：停止本课件并通知父页面跳过它，避免父页面一直空等
+    function failCourse(reason) {
+      if (FINISHED) return;
+      FINISHED = true;
+      ACTIVE = false;
+      showBubble(reason, 'err');
+      notifyStatus(reason, true);
+      postToParents({ type: 'WEIBAN_UI_COURSE_FAILED', reason });
+    }
+
     async function runCoursewareLoop() {
       console.log('[微伴UI] 课件自动化启动');
       const state = {
@@ -2703,90 +2845,114 @@
         answers: buildAnswerTables(),
       };
 
-      let videoDone = false;
+      // 同一门课里可能有多个视频（或多个 <video> 元素）：每个元素只自动看完一次
+      const finishedVideos = new WeakSet();
+      const nextVideo = () => {
+        const info = findVisibleVideo();
+        return info && !finishedVideos.has(info.video) ? info : null;
+      };
       let scrollDone = false;
       let idle = 0;
       let lastCompletionCheck = 0;
+      let errorCount = 0;
+      let lastErrorAt = 0;
+      // 单门课超时只统计“实际在学”的时间：手动暂停的时长不计入，避免暂停回来立刻被判超时
+      let activeMs = 0;
+      let activeSince = 0;
 
       for (;;) {
         if (FINISHED) return;
         if (!ACTIVE) {
+          if (activeSince) {
+            activeMs += Date.now() - activeSince;
+            activeSince = 0;
+          }
           await sleep(500);
           continue;
         }
-
-        const ok = await guardCourseware();
-        if (!ok) continue;
-        if (FINISHED) return;
-
-        if (Date.now() - lastCompletionCheck > 2000) {
-          if (await handleCompletionPopup()) return;
-          lastCompletionCheck = Date.now();
+        if (!activeSince) activeSince = Date.now();
+        if (activeMs + (Date.now() - activeSince) > CONFIG.maxCourseMinutes * 60 * 1000) {
+          failCourse('单门课学习超时，已停止自动操作并跳过该课程。');
+          return;
         }
 
-        // 1. 视频
-        if (!videoDone) {
-          const videoInfo = findVisibleVideo();
+        try {
+          const ok = await guardCourseware();
+          if (!ok) continue;
+          if (FINISHED) return;
+
+          if (Date.now() - lastCompletionCheck > 2000) {
+            if (await handleCompletionPopup()) return;
+            lastCompletionCheck = Date.now();
+          }
+
+          // 1. 视频
+          const videoInfo = nextVideo();
           if (videoInfo) {
             await watchVideo(videoInfo);
-            videoDone = true;
+            finishedVideos.add(videoInfo.video);
             scrollDone = false;
             idle = 0;
             continue;
           }
-        }
 
-        // 2. 交互式幻灯片 / 微测验
-        if (isInteractivePage()) {
-          const progressed = await stepInteractive(state);
-          if (progressed) {
+          // 2. 交互式幻灯片 / 微测验
+          if (isInteractivePage()) {
+            const progressed = await stepInteractive(state);
+            if (progressed) {
+              idle = 0;
+              continue;
+            }
+          }
+
+          // 2.5 老版 CreateJS / Flash 画布课件：点击画布里的“点击继续”
+          const canvasClicked = await clickCreateJSContinue();
+          if (canvasClicked) {
             idle = 0;
             continue;
           }
-        }
 
-        // 2.5 老版 CreateJS / Flash 画布课件：点击画布里的“点击继续”
-        const canvasClicked = await clickCreateJSContinue();
-        if (canvasClicked) {
-          idle = 0;
-          continue;
-        }
-
-        // 3. 长文
-        if (!scrollDone) {
-          const hasVideo = findVisibleVideo();
-          if (articleScrollable() && (videoDone || !hasVideo)) {
+          // 3. 长文（还有没看完的视频时先不滚走）
+          if (!scrollDone && articleScrollable() && !nextVideo()) {
             await scrollArticleSlowly();
             scrollDone = true;
             idle = 0;
             continue;
           }
-        }
 
-        // 4. 按文字找“开始/继续/完成”
-        const textBtn = findButtonByFunctionText();
-        if (textBtn) {
-          showBubble(`点击功能按钮：${cleanText(textBtn.innerText)}`);
-          await humanClick(textBtn, cleanText(textBtn.innerText));
-          idle = 0;
-          await sleep(randInt(900, 1800));
-          continue;
-        }
+          // 4. 按文字找“开始/继续/完成”
+          const textBtn = findButtonByFunctionText();
+          if (textBtn) {
+            showBubble(`点击功能按钮：${cleanText(textBtn.innerText)}`);
+            await humanClick(textBtn, cleanText(textBtn.innerText));
+            idle = 0;
+            await sleep(randInt(900, 1800));
+            continue;
+          }
 
-        await sleep(1600);
-        idle++;
-        if (idle === 12) showBubble('当前页面没有可点控件，等待页面变化…', 'warn');
-        if (idle === 40) {
-          showBubble('长时间没有可操作控件，请手动查看课件。', 'warn');
-          idle = 0;
-          await sleep(10000);
-        }
-
-        if (Date.now() - startedAt > CONFIG.maxCourseMinutes * 60 * 1000) {
-          showBubble('单门课学习超时，已停止自动操作。', 'err');
-          FINISHED = true;
-          ACTIVE = false;
-          return;
+          await sleep(1600);
+          idle++;
+          if (idle === 12) showBubble('当前页面没有可点控件，等待页面变化…', 'warn');
+          if (idle === 40) {
+            showBubble('长时间没有可操作控件，请手动查看课件。', 'warn');
+            idle = 0;
+            await sleep(10000);
+          }
+        } catch (err) {
+          // 平台异常（701 等）继续向上抛，由 startCourseware 的 catch 统一收尾
+          if (err && err.name === 'AbnormalError') throw err;
+          // 只统计 90 秒内接连出现的错误；偶发一次（例如切页瞬间视频元素消失）重试即可
+          const nowErr = Date.now();
+          errorCount = nowErr - lastErrorAt < 90000 ? errorCount + 1 : 1;
+          lastErrorAt = nowErr;
+          console.error('[微伴UI] 课件步骤异常：', err);
+          const message = err && err.message ? err.message : String(err);
+          if ((err && err.fatal) || errorCount >= 6) {
+            failCourse(`课件自动学习中断：${message}`);
+            return;
+          }
+          showBubble(`课件步骤异常，稍后重试：${message}`, 'warn');
+          await sleep(2500);
         }
       }
     }
